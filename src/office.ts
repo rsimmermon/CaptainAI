@@ -18,7 +18,7 @@ import { storeAttachments, type Attachment, type Upload } from './attachments';
 import { dirname, isAbsolute, join } from 'node:path';
 import { changedRows, fingerprint, type SessionTurn, type StoredSession } from './sessions';
 import { claudeWarm, releaseClaude } from './claude-session';
-import { codexWarm, readCodexResult, releaseSession } from './codex-server';
+import { steeringServer, codexWarm, readCodexResult, releaseSession } from './codex-server';
 import { compactSession, runAgent, type Runner } from './runner';
 
 import {
@@ -139,6 +139,7 @@ export interface Office {
   };
 }
 interface Change {
+  RunID?: string;
   Guardrails?: Guardrails;
   Rule?: Partial<Rule>;
   Answers?: unknown;
@@ -790,19 +791,50 @@ export class Offices {
       next: nextTime(r, Date.now()),
     };
   }
+  private steering(o: Office) {
+    const job = o.Running;
+    if (!job || !o.Flight?.turn || o.Flight.run !== job.RunID) return;
+    return steeringServer(o.ID + '/' + job.AgentID + (job.Kind === 'work' ? '/work' : '/office'), o.Flight.turn);
+  }
+  private async steer(o: Office, c: Change) {
+    const job = o.Running, turn = o.Flight?.turn, server = this.steering(o);
+    if (!server || !job || !turn || job.RunID !== c.RunID ||
+        (c.AgentID !== job.AgentID && c.AgentID !== job.RequestedAgentID) || !c.AgentID)
+      throw Error('This chat no longer has that active turn. Choose Send to queue your message.');
+    const text = typeof c.Text === 'string' ? c.Text.trim() : '';
+    const files = storeAttachments(join(dirname(this.path), 'attachments', o.ID, randomUUID()), c.Attachments);
+    if (!text && !files.length) throw Error('Enter a message or attach a file.');
+    const brief = text || 'Please review the attached files.';
+    try {
+      await server.steer(turn, brief, files);
+    } catch (error) {
+      for (const file of files) rmSync(file.path, { force: true });
+      throw error;
+    }
+    const agent = o.Agents.find(a => a.ID === job.AgentID)!;
+    event(o, 'You', agent.Name, brief, job.TaskID, [...new Set([o.Lead, job.AgentID, c.AgentID])]);
+    const message = o.Inbox.at(-1)!;
+    message.RunID = job.RunID;
+    message.Attachments = files;
+    this.save(o);
+  }
   view() {
-    return this.list.map(({ Sessions, SessionNotes, Flight, ReceiverKeyHash, ...office }) => ({
-      ...office,
-      ReceiverPaired: Boolean(ReceiverKeyHash),
-      Agents: office.Agents.map((agent) => {
-        const keys = ['/office', '/work'].map((suffix) => agent.ID + suffix);
-        const warm = keys.some(
-          (key) => codexWarm(office.ID + '/' + key) || claudeWarm(office.ID + '/' + key),
-        );
-        const saved = keys.some((key) => Sessions?.[key]);
-        return { ...agent, SessionState: warm ? 'warm' : saved ? 'sleeping' : 'new' };
-      }),
-    }));
+    return this.list.map((o) => {
+      const { Sessions, SessionNotes, Flight, ReceiverKeyHash, ...office } = o;
+      return {
+        ...office,
+        SteerRunID: this.steering(o) ? office.Running?.RunID : undefined,
+        ReceiverPaired: Boolean(ReceiverKeyHash),
+        Agents: office.Agents.map((agent) => {
+          const keys = ['/office', '/work'].map((suffix) => agent.ID + suffix);
+          const warm = keys.some(
+            (key) => codexWarm(office.ID + '/' + key) || claudeWarm(office.ID + '/' + key),
+          );
+          const saved = keys.some((key) => Sessions?.[key]);
+          return { ...agent, SessionState: warm ? 'warm' : saved ? 'sleeping' : 'new' };
+        }),
+      };
+    });
   }
   stop() {
     for (const finish of this.receives.values()) finish(false);
@@ -941,6 +973,7 @@ export class Offices {
     }
     const o = this.list.find((o) => o.ID === c.OfficeID);
     if (!o) throw Error('Office no longer exists.');
+    if (c.Action === 'steer') return this.steer(o, c);
     if (!['message', 'withdraw', 'answer'].includes(c.Action) && o.Revision !== c.Revision)
       throw Error('The office changed. Reopen this form to apply your edit.');
     if (c.Action === 'deleteOffice') {

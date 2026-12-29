@@ -449,6 +449,27 @@
 .compose-target {
   margin-bottom: 6px;
 }
+.delivery-mode {
+  display: inline-flex;
+  margin-left: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.delivery-mode button {
+  border: 0;
+  border-radius: 0;
+  background: var(--surface);
+  color: var(--ink);
+  padding: 4px 10px;
+  font: inherit;
+}
+.delivery-mode button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--surface);
+}
+.delivery-mode button:disabled { opacity: .55; }
+.delivery-mode button:focus-visible { outline-offset: -3px; }
 .compose-target select {
   font: inherit;
   color: var(--ink);

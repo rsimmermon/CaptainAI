@@ -216,7 +216,7 @@ export async function startHost(options: HostOptions, runner?: Runner) {
             )
               throw Error('Choose an engine and model available on the office host.');
           }
-          offices.change(action);
+          await offices.change(action);
         } else if (path !== '/api/state' || req.method !== 'GET') {
           res.writeHead(404).end();
           return;

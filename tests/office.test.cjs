@@ -137,6 +137,46 @@ test('managed Codex and Claude return a one-time decision on the live tool reque
   }
 });
 
+test('steering reaches the selected live turn while Send stays queued', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-steer-'));
+  const catalog = require('../dist/catalog');
+  const original = catalog.codexServerCommand;
+  function fixture() {
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (!id) return;
+      if (method === 'turn/steer' && (params.threadId !== 'thread' ||
+          params.expectedTurnId !== 'turn' || params.input[0].text !== 'Change direction'))
+        return console.log(JSON.stringify({ id, error: { message: 'Unexpected steering request' } }));
+      const result = { 'thread/start': { thread: { id: 'thread' } },
+        'turn/start': { turn: { id: 'turn' } }, 'turn/steer': { turnId: 'turn' } };
+      console.log(JSON.stringify({ id, result: result[method] || {} }));
+    });
+  }
+  const script = path.join(dir, 'fixture.cjs');
+  fs.writeFileSync(script, '(' + fixture.toString() + ')()');
+  catalog.codexServerCommand = () => ({ executable: process.execPath, args: [script] });
+  const host = makeOffices(dir, dir);
+  t.after(async () => {
+    host.stop();
+    catalog.codexServerCommand = original;
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  });
+  const o = host.list[0];
+  const change = action => host.change({ OfficeID: o.ID, AgentID: o.Lead, ...action });
+  change({ Action: 'message', Text: 'Start work' });
+  for (let n = 0; n < 100 && !host.view()[0].SteerRunID; n++)
+    await new Promise(resolve => setTimeout(resolve, 30));
+  const run = host.view()[0].SteerRunID;
+  assert.ok(run);
+  change({ Action: 'message', Text: 'Later' });
+  await assert.rejects(change({ Action: 'steer', RunID: 'stale', Text: 'Wrong turn' }), /active turn/);
+  await change({ Action: 'steer', RunID: run, Text: 'Change direction' });
+  assert.deepEqual(o.Queue.map(j => j.Brief), ['Later']);
+  assert.equal(o.Inbox.at(-1).RunID, run);
+  assert.equal(o.Inbox.at(-1).Text, 'Change direction');
+});
+
 test('office token limits deduplicate usage, survive restart and release queued turns', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-budget-'));
   let calls = 0;

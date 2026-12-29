@@ -505,6 +505,7 @@ let sessionID = '',
   inboxRecipient = '';
 const expandedTurns = new Set(),
   sending = new Set(),
+  steeringDrafts = new Map(),
   scrollPositions = new Map();
 function recipient() {
   const key =
@@ -979,7 +980,17 @@ function composer() {
   const a = recipient(),
     key = office.ID + '/' + a.ID,
     pending = Boolean(office.Running || office.Queue.length);
-  const composerLabel =
+  const steerRun = steeringDrafts.get(key);
+  const available = office.SteerRunID && [office.Running?.AgentID, office.Running?.RequestedAgentID].includes(a.ID);
+  const label = steerRun ? 'Steer active turn' : pending ? 'Queue message' : 'Send message';
+  const locked = sending.has(key);
+  const mode = '<div class="delivery-mode" role="group" aria-label="Message delivery">' +
+    '<button type="button" data-mode="send" aria-pressed="' + !steerRun + '" title="Send in queue order"' +
+    (locked ? ' disabled' : '') + '>Send</button>' +
+    '<button type="button" data-mode="steer" aria-pressed="' + Boolean(steerRun) + '" title="' +
+    (available ? 'Guide the active turn' : 'Steer requires an active Codex turn in this chat') + '"' +
+    (!available || locked ? ' disabled' : '') + '>Steer</button></div>';
+  const composerLabel = steerRun ? 'Guide the active turn' :
     a.ID === office.Lead
       ? 'Message ' + a.Name
       : 'Message ' + nameOf(office.Lead) + ' about ' + a.Name;
@@ -1003,7 +1014,7 @@ function composer() {
     queueList(a, page === 'Conversations') +
     '<div class="compose-target">' +
     targets +
-    badge(a) +
+    badge(a) + mode +
     '</div><div class="draft-files">' +
     draftChips(key) +
     '</div><div class="session-input"><button id="attach" type="button" title="Attach files or images" aria-label="Attach files or images">' +
@@ -1019,9 +1030,9 @@ function composer() {
       ? 'disabled'
       : '') +
     ' type="submit" class="send-turn" aria-label="' +
-    (pending ? 'Queue message' : 'Send message') +
+    label +
     '" title="' +
-    (pending ? 'Queue message' : 'Send message') +
+    label +
     '">' +
     planeIcon +
     '</button></div><div class="session-meta"><span>' +
@@ -1406,6 +1417,14 @@ function render() {
       oid = office.ID,
       key = oid + '/' + a.ID,
       input = $('#message');
+    for (const button of document.querySelectorAll('[data-mode]')) {
+      button.onclick = () => {
+        if (button.dataset.mode === 'steer') steeringDrafts.set(key, office.SteerRunID);
+        else steeringDrafts.delete(key);
+        render();
+        $('#message').focus();
+      };
+    }
     input.oninput = (e) => {
       draft[key] = e.target.value;
       $('#chat .send-turn').disabled =
@@ -1453,18 +1472,26 @@ function render() {
         text = original.trim();
       const staged = [...(attachmentDrafts.get(key) || [])];
       if ((!text && !staged.length) || sending.has(key)) return;
+      const run = steeringDrafts.get(key);
+      if (run && run !== office.SteerRunID) {
+        toast('That turn has ended. Choose Send to queue your message.');
+        return;
+      }
       sending.add(key);
+      for (const button of e.target.querySelectorAll('[data-mode]')) button.disabled = true;
       const button = e.target.querySelector('.send-turn');
       button.disabled = true;
       try {
         const attachments = await Promise.all(staged.map((x) => filePayload(x.file)));
         await change({
-          Action: 'message',
+          Action: run ? 'steer' : 'message',
+          RunID: run,
           OfficeID: oid,
           AgentID: a.ID,
           Text: text,
           Attachments: attachments,
         });
+        steeringDrafts.delete(key);
         attachmentDrafts.set(
           key,
           (attachmentDrafts.get(key) || []).filter((f) => !staged.includes(f)),

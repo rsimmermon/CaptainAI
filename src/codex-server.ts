@@ -11,6 +11,10 @@ const servers = new Map<string, CodexServer>();
 export function codexWarm(key: string) {
   return servers.has(key);
 }
+export function steeringServer(key: string, turn?: string) {
+  const server = servers.get(key);
+  return turn && server?.activeTurn === turn ? server : undefined;
+}
 export function idleMilliseconds() {
   const minutes = Number(process.env.CAPTAIN_AGENT_IDLE_MINUTES || 20);
   return (Number.isFinite(minutes) && minutes >= 0 ? Math.min(minutes, 1440) : 20) * 60000;
@@ -21,6 +25,19 @@ export function releaseSession(key: string) {
 
 class CodexServer {
   private process: ChildProcessWithoutNullStreams;
+  activeTurn?: string;
+  async steer(turn: string, text: string, files: Attachment[]) {
+    if (this.activeTurn !== turn) throw Error('This turn has ended.');
+    const result = await this.request('turn/steer', {
+      threadId: this.thread,
+      expectedTurnId: turn,
+      input: [
+        { type: 'text', text: text + files.map(f => '\nAttachment: ' + JSON.stringify(f.name) + ' at ' + JSON.stringify(f.path)).join('') },
+        ...files.filter(f => f.image).map(f => ({ type: 'localImage', path: f.path })),
+      ],
+    });
+    if (result.turnId !== turn) throw Error('Codex did not confirm steering this turn.');
+  }
   private counter = 0;
   private pending = new Map<
     number,
@@ -250,6 +267,7 @@ class CodexServer {
         ],
       }).then((result) => {
         turn = result.turn.id;
+        this.activeTurn = turn;
         session.record(this.thread, turn);
         for (const message of early) this.onEvent?.(message.method, message.params);
       });
@@ -264,6 +282,7 @@ class CodexServer {
       this.close();
       throw err;
     } finally {
+      this.activeTurn = undefined;
       this.approvals.abort();
       this.onApproval = undefined;
       this.onEvent = undefined;
