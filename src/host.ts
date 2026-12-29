@@ -143,11 +143,13 @@ export async function startHost(options: HostOptions, runner?: Runner) {
         }
         if (path === '/api/change' && req.method === 'POST') {
           const action = await body(req, 34 * 1024 * 1024);
-          if (action.Action === 'agent' && action.Agent?.Engine !== 'Custom') {
-            const engine = (await getCatalog()).find((e) => e.engine === action.Agent?.Engine);
+          const configuredAgent = action.Action === 'office' ? action.Lead :
+            action.Action === 'agent' ? action.Agent : undefined;
+          if (configuredAgent && configuredAgent.Engine !== 'Custom') {
+            const engine = (await getCatalog()).find((e) => e.engine === configuredAgent.Engine);
             if (
               !engine ||
-              (action.Agent.Model && !engine.models.some((m) => m.id === action.Agent.Model))
+              (configuredAgent.Model && !engine.models.some((m) => m.id === configuredAgent.Model))
             )
               throw Error('Choose an engine and model available on the office host.');
           }

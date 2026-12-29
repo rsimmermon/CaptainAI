@@ -689,4 +689,9 @@ dialog textarea {
 }
 
 .office-menu-list { display: grid; gap: 8px; margin: 12px 0; }
+.office-setup { max-width: 560px; }
+.office-setup .office-menu-list { margin-top: 24px; }
+.office-setup .office-menu-list button { text-align: left; }
+.office-setup .office-menu-list small { display: block; margin-top: 4px; overflow-wrap: anywhere; }
+#fields h3 { margin: 22px 0 8px; }
 .floor-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

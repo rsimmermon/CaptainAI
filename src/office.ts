@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { storeAttachments, type Attachment, type Upload } from './attachments';
-import { dirname, basename, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { changedRows, fingerprint, type SessionTurn, type StoredSession } from './sessions';
 import { claudeWarm, releaseClaude } from './claude-session';
 import { codexWarm, readCodexResult, releaseSession } from './codex-server';
@@ -136,6 +136,7 @@ interface Change {
   Root?: string;
   Name?: string;
   Agent?: Agent;
+  Lead?: Partial<Agent>;
   Task?: Task;
 }
 const orchestratorProfile = {
@@ -416,14 +417,12 @@ export class Offices {
   private controller = new AbortController();
   constructor(
     dir: string,
-    root: string,
+    _root: string,
     private runner: Runner = runAgent,
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.path = join(dir, 'offices.json');
     this.list = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : [];
-    if (!this.list.length)
-      this.change({ Action: 'office', Root: root, Name: basename(root) || 'My office' });
     for (const o of this.list) {
       o.Automations ??= [];
       for (const t of o.Tasks) if (t.Status === 'Blocked') t.BlockedSince ??= Date.now();
@@ -682,18 +681,23 @@ export class Offices {
       const root = realpathSync(path);
       if (this.list.some((o) => o.Root === root))
         throw Error('An office already uses this repo folder.');
+      const setup = c.Lead;
+      if (!setup || !['Claude', 'Codex', 'Custom'].includes(setup.Engine || ''))
+        throw Error('Choose an orchestrator engine.');
+      if (setup.Engine === 'Custom' && !localExecutable(required(setup.Command, 'an executable'), root))
+        throw Error('Choose an executable installed on the office host.');
       const lead: Agent = {
         ID: randomUUID(),
-        Name: 'Orchestrator',
+        Name: required(setup.Name, 'an orchestrator name'),
         ...orchestratorProfile,
         Workspace: 'shared',
         Avatar: chooseAvatar([]),
-        Engine: 'Codex',
-        Model: '',
-        Effort: 'medium',
+        Engine: setup.Engine!,
+        Model: String(setup.Model || ''),
+        Effort: String(setup.Effort || ''),
         Context: '',
-        Command: '',
-        Args: [],
+        Command: setup.Engine === 'Custom' ? required(setup.Command, 'an executable') : '',
+        Args: Array.isArray(setup.Args) ? setup.Args.map(String) : [],
       };
       const o: Office = {
         ID: randomUUID(),

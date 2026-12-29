@@ -65,9 +65,17 @@ async function api(change, route) {
 }
 function update(list) {
   offices = list;
-  office = list.find((o) => o.ID === localStorage.getItem('captain-office')) || list[0];
-  for (const k of ['Tasks', 'Queue', 'Inbox', 'Questions']) office[k] ??= [];
+  office = list.find((o) => o.ID === localStorage.getItem('captain-office'));
   $('#connection').textContent = 'Host connected';
+  if (!office) {
+    const next = 'choose:' + list.map((o) => o.ID + ':' + o.Name).join('|');
+    if (next !== revision) {
+      revision = next;
+      renderOfficeChooser();
+    }
+    return;
+  }
+  for (const k of ['Tasks', 'Queue', 'Inbox', 'Questions']) office[k] ??= [];
   $('#crumb').textContent = office.Name;
   const next =
     office.ID +
@@ -175,11 +183,76 @@ function select(name, label, options, value) {
   );
 }
 function openOfficeMenu() {
-  if (!office) return;
+  if (!office) return renderOfficeChooser();
   dialog('Offices', '<div class="office-menu-list">' + offices.map(o =>
     '<button type="button" class="outline" data-office-option="' + esc(o.ID) + '">' + esc(o.Name) + '</button>'
   ).join('') + '<button type="button" data-office-option="+">+ New office</button>' +
     '<button type="button" data-office-option="properties">Office properties…</button></div>', 'Done', () => {});
+}
+function renderOfficeChooser() {
+  $('#crumb').textContent = 'Workspace';
+  $('#page').textContent = 'Offices';
+  $('#nav').innerHTML = '';
+  $('#content').innerHTML = '<div class="wrap office-setup"><h1>' +
+    (offices.length ? 'Choose an office' : 'Set up your first office') + '</h1>' +
+    '<p class="sub">' + (offices.length
+      ? 'Choose an existing office or open a new one.'
+      : 'Choose a repository folder and configure its orchestrator to get started.') + '</p>' +
+    '<div class="office-menu-list">' + offices.map((o) =>
+      '<button type="button" class="outline" data-office-option="' + esc(o.ID) + '">' +
+      esc(o.Name) + '<small>' + esc(o.Root) + '</small></button>').join('') +
+    '<button type="button" class="primary" data-office-option="+">Open a new office</button></div></div>';
+}
+async function openOfficeSetup() {
+  dialog('Open a new office',
+    field('Name', 'Office name', '', true) +
+    field('Root', 'Absolute repo folder on this host', '', true) +
+    (window.captainFolders ? '<button type="button" class="outline" id="browse-repo">Browse folders…</button>' : '') +
+    '<h3>Orchestrator</h3>' +
+    field('LeadName', 'Name', 'Orchestrator', true) +
+    '<p id="discovering" role="status">Checking engines on the office host…</p>',
+    'Create office', () => { throw Error('Engine discovery is still running.'); });
+  $('#submit').disabled = true;
+  if (window.captainFolders) $('#browse-repo').onclick = async () => {
+    try {
+      const folder = await window.captainFolders.chooseRepository();
+      if (folder && $('#dialog').open) $('[name=Root]').value = folder;
+    } catch (err) { $('#formerror').textContent = err.message; }
+  };
+  const loading = $('#discovering');
+  try {
+    const engines = await api(null, '/api/engines');
+    if (!loading.isConnected || !$('#dialog').open) return;
+    const options = engines.map((e) => [e.engine, e.engine]);
+    options.push(['Custom', 'Other installed executable…']);
+    loading.remove();
+    $('#fields').insertAdjacentHTML('beforeend',
+      select('LeadEngine', 'AI engine', options, options[0][0]) +
+      '<div id="setup-model"></div>' +
+      field('LeadEffort', 'Reasoning effort', 'medium') +
+      '<div id="setup-custom">' +
+      field('LeadCommand', 'Executable name or path on the host') +
+      area('LeadArgs', 'Arguments (one per line)') +
+      '<p class="sub">Available placeholders: {model}, {effort}, {root}, {prompt}. The CLI also receives the prompt on stdin.</p></div>');
+    const engine = $('[name=LeadEngine]');
+    function toggle() {
+      const custom = engine.value === 'Custom';
+      $('#setup-custom').hidden = !custom;
+      $('[name=LeadCommand]').required = custom;
+      const models = engines.find((e) => e.engine === engine.value)?.models || [];
+      $('#setup-model').innerHTML = select('LeadModel', 'Model',
+        [['', 'CLI default'], ...models.map((m) => [m.id, m.label])], '');
+    }
+    engine.onchange = toggle;
+    toggle();
+    $('#submit').disabled = false;
+    modalAction = (v) => change({ Action: 'office', Name: v.Name, Root: v.Root,
+      Lead: { Name: v.LeadName, Engine: v.LeadEngine, Model: v.LeadModel,
+        Effort: v.LeadEffort, Command: v.LeadCommand,
+        Args: v.LeadArgs.split('\n').filter(Boolean) } });
+  } catch (err) {
+    if (loading.isConnected) loading.textContent = 'Could not read installed engines. ' + err.message;
+  }
 }
 function chooseOffice(key) {
   if (key === 'properties') {
@@ -198,14 +271,7 @@ function chooseOffice(key) {
     return;
   }
   if (key === '+') {
-    dialog(
-      'Open a new office',
-      field('Name', 'Office name', '', true) +
-        field('Root', 'Absolute repo folder on this host', '', true),
-      'Create office',
-      (v) => change({ Action: 'office', ...v }),
-    );
-    return;
+    return openOfficeSetup();
   }
   localStorage.setItem('captain-office', key);
   page = 'Home';

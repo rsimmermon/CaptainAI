@@ -190,18 +190,20 @@ else {
     .then(async () => {
       if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(pngIcon);
       const options = config(app.getPath('userData'), process.cwd());
-      if (!existsSync(join(options.dir, 'offices.json')) && app.isPackaged) {
-        const picked = await dialog.showOpenDialog({
-          title: 'Choose the repo for your first office',
+      host = await startHost(options);
+      ipcMain.handle('office:choose-repository', async (event) => {
+        if (
+          !win ||
+          event.sender !== win.webContents ||
+          event.senderFrame !== win.webContents.mainFrame ||
+          new URL(event.senderFrame.url).origin !== new URL(host.url).origin
+        ) return null;
+        const picked = await dialog.showOpenDialog(win, {
+          title: 'Choose a repository folder',
           properties: ['openDirectory'],
         });
-        if (picked.canceled) {
-          app.quit();
-          return;
-        }
-        options.root = picked.filePaths[0];
-      }
-      host = await startHost(options);
+        return picked.canceled ? null : picked.filePaths[0];
+      });
       ipcMain.handle('composer:clipboard-image', async (event) => {
         if (
           !win ||

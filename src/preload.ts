@@ -21,5 +21,8 @@ contextBridge.exposeInMainWorld('captainClipboard', {
     return ipcRenderer.invoke('composer:clipboard-image');
   },
 });
+contextBridge.exposeInMainWorld('captainFolders', {
+  chooseRepository: () => ipcRenderer.invoke('office:choose-repository'),
+});
 
 ipcRenderer.on('office:properties', () => document.dispatchEvent(new Event('captain-office-properties')));

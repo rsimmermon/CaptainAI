@@ -11,7 +11,7 @@ npm ci
 npm start
 ```
 
-Development starts with the current directory as the first office. A packaged desktop app asks for its first repo folder. Use the office selector to create or reopen another office. Each office starts with one editable orchestrator. Configure its CLI under **Agents → Edit agent** before sending work.
+When no office is selected, CaptainAI shows an office chooser. Open a new office by naming it, choosing an existing repository folder on the host, and configuring its orchestrator engine, model and reasoning effort. The desktop setup form includes a folder picker; on a paired phone, enter the host folder's absolute path. If the last opened office is unavailable, choose another office or open a new one. You can refine the orchestrator's profile later under **Agents → Edit agent**.
 
 `npm run package` produces the native desktop distribution in `release/<platform>-<architecture>/`. Run it on each target operating system and architecture. Distribute the whole Windows or Linux folder, or the macOS application bundle. The macOS build uses local ad-hoc signing. Store installers, distribution certificates and notarization are outside this build. On Linux, run `./install-launcher.sh` from the extracted release folder to add CaptainAI to your application menu. Run it again if you move the folder.
 

@@ -5,6 +5,77 @@ const path = require('node:path');
 const os = require('node:os');
 const { startHost } = require('../dist/host');
 const { commandFor } = require('../dist/runner');
+function makeOffices(dir, root, runner) {
+  const { Offices } = require('../dist/office');
+  const host = new Offices(dir, root, runner);
+  if (!host.list.length)
+    host.change({ Action: 'office', Name: 'Test office', Root: root,
+      Lead: { Name: 'Orchestrator', Engine: 'Codex' } });
+  return host;
+}
+async function createOfficeViaApi(origin, headers, root) {
+  const response = await fetch(origin + '/api/change', { method: 'POST', headers,
+    body: JSON.stringify({ Action: 'office', Name: 'Test office', Root: root,
+      Lead: { Name: 'Orchestrator', Engine: 'Custom', Command: process.execPath } }) });
+  assert.equal(response.status, 200);
+  return (await response.json())[0];
+}
+
+test('an empty host waits for explicit office and orchestrator setup', () => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-empty-'));
+  const host = new Offices(dir, dir);
+  assert.deepEqual(host.view(), []);
+  assert.equal(fs.existsSync(path.join(dir, 'offices.json')), false);
+  fs.writeFileSync(path.join(dir, 'offices.json'), '[]');
+  const stillEmpty = new Offices(dir, dir);
+  assert.deepEqual(stillEmpty.view(), []);
+  stillEmpty.stop();
+  assert.throws(() => host.change({ Action: 'office', Name: 'Office', Root: dir }), /orchestrator engine/);
+  assert.throws(() => host.change({ Action: 'office', Name: 'Office', Root: dir,
+    Lead: { Name: 'Captain', Engine: 'Custom', Command: 'missing-captain-executable' } }), /executable installed/);
+  assert.equal(host.list.length, 0);
+  host.change({ Action: 'office', Name: 'Office', Root: dir,
+    Lead: { Name: 'Captain', Engine: 'Custom', Command: process.execPath, Effort: 'low' } });
+  assert.equal(host.list[0].Agents[0].Name, 'Captain');
+  assert.equal(host.list[0].Agents[0].Engine, 'Custom');
+  host.stop();
+  const reopened = new Offices(dir, dir);
+  assert.equal(reopened.list.length, 1);
+  reopened.stop();
+});
+
+test('an unavailable last opened office shows the chooser', () => {
+  const vm = require('node:vm');
+  const elements = new Map();
+  const storage = new Map([['captain-office', 'missing']]);
+  const ctx = {
+    URLSearchParams,
+    location: { hash: '' },
+    localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    document: {
+      querySelector: (selector) => {
+        if (!elements.has(selector)) elements.set(selector, { textContent: '', innerHTML: '' });
+        return elements.get(selector);
+      },
+      addEventListener() {},
+    },
+    fetch: () => new Promise(() => {}),
+    setInterval() {},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  ctx.update([]);
+  assert.match(elements.get('#content').innerHTML, /Set up your first office/);
+  const available = { ID: 'available', Name: 'Existing office', Root: '/repo', Revision: 1,
+    Agents: [], Tasks: [], Queue: [], Inbox: [], Questions: [] };
+  ctx.update([available]);
+  assert.match(elements.get('#content').innerHTML, /Choose an office/);
+  assert.match(elements.get('#content').innerHTML, /Existing office/);
+  vm.runInNewContext('render=()=>{}', ctx);
+  ctx.chooseOffice('available');
+  assert.equal(storage.get('captain-office'), 'available');
+  assert.equal(elements.get('#crumb').textContent, 'Existing office');
+});
 
 test('paired operator drives a custom worker through the board and Inbox', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-test-'));
@@ -67,7 +138,11 @@ test('paired operator drives a custom worker through the board and Inbox', async
   const { code } = await (await api('pair', admin, {})).json();
   const { token } = await (await api('redeem', '', { code })).json();
   assert.equal((await api('redeem', '', { code })).status, 401);
-  let [o] = await (await api('state', token)).json();
+  assert.deepEqual(await (await api('state', token)).json(), []);
+  const created = await api('change', token, { Action: 'office', Name: 'Test office', Root: repo,
+    Lead: { Name: 'Orchestrator', Engine: 'Custom', Command: process.execPath } });
+  assert.equal(created.status, 200);
+  let [o] = await created.json();
   async function edit(change) {
     const res = await api('change', token, { OfficeID: o.ID, Revision: o.Revision, ...change });
     assert.equal(res.status, 200);
@@ -120,7 +195,8 @@ test('paired operator drives a custom worker through the board and Inbox', async
   assert.equal(persisted.Agents[1].Goals, 'Check the output file');
   const other = path.join(dir, 'other');
   fs.mkdirSync(other);
-  await edit({ Action: 'office', Name: 'Second office', Root: other });
+  await edit({ Action: 'office', Name: 'Second office', Root: other,
+    Lead: { Name: 'Orchestrator', Engine: 'Custom', Command: process.execPath } });
   const list = await (await api('state', admin)).json();
   assert.equal(list[1].Tasks.length, 0);
   assert.equal(list[1].Agents.length, 1);
@@ -151,7 +227,7 @@ test('follow-ups wait in FIFO order, can be withdrawn, and stay attached to a re
       Reply: '## Response\n' + JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1)).trigger.Brief,
     });
   };
-  const host = new Offices(dir, dir, runner);
+  const host = makeOffices(dir, dir, runner);
   t.after(() => {
     host.stop();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -296,7 +372,7 @@ test('queued uploads reach the agent and transcript as the original bytes', asyn
   t.after(() => host.close());
   const url = new URL(host.url),
     headers = { Authorization: 'Bearer ' + url.hash.slice(9), 'Content-Type': 'application/json' };
-  const [office] = await (await fetch(url.origin + '/api/state', { headers })).json();
+  const office = await createOfficeViaApi(url.origin, headers, dir);
   const send = async (Attachments) =>
     fetch(url.origin + '/api/change', {
       method: 'POST',
@@ -614,7 +690,7 @@ test('worker clarification escalates, survives restart, and resumes once for two
       });
     return '{"Reply":"Reviewed"}';
   };
-  let host = new Offices(dir, dir, runner);
+  let host = makeOffices(dir, dir, runner);
   t.after(() => host.stop());
   let o = host.list[0];
   const edit = (values) => host.change({ OfficeID: o.ID, Revision: o.Revision, ...values });
@@ -647,7 +723,7 @@ test('worker clarification escalates, survives restart, and resumes once for two
   );
   assert.equal(o.Queue.length, 1);
   host.stop();
-  host = new Offices(dir, dir, runner);
+  host = makeOffices(dir, dir, runner);
   o = host.list[0];
   await until(() => o.Questions[0].Delivery === 'delivered' && !o.Running && !o.Queue.length);
   const resumed = turns.filter((turn) => turn.prompt.includes('Resume from these checkpoints'));
@@ -661,7 +737,7 @@ test('worker clarification escalates, survives restart, and resumes once for two
 test('permission cards require a scoped choice and cancellation closes pending input', async (t) => {
   const { Offices } = require('../dist/office');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-permission-'));
-  const host = new Offices(dir, dir, async () =>
+  const host = makeOffices(dir, dir, async () =>
     JSON.stringify({
       Question: {
         kind: 'permission',
@@ -708,7 +784,12 @@ test('agent catalog endpoint scopes choices to the host and rejects unavailable 
     assert.ok(['Codex', 'Claude'].includes(engine.engine));
     assert.ok(engine.models.every((m) => typeof m.id === 'string' && typeof m.label === 'string'));
   }
-  const [office] = await (await fetch(url.origin + '/api/state', { headers })).json();
+  assert.deepEqual(await (await fetch(url.origin + '/api/state', { headers })).json(), []);
+  const invalidSetup = await fetch(url.origin + '/api/change', { method: 'POST', headers,
+    body: JSON.stringify({ Action: 'office', Name: 'Bad office', Root: dir,
+      Lead: { Name: 'Orchestrator', Engine: 'Codex', Model: 'absent-model-329ac' } }) });
+  assert.equal(invalidSetup.status, 400);
+  const office = await createOfficeViaApi(url.origin, headers, dir);
   const save = (Agent) =>
     fetch(url.origin + '/api/change', {
       method: 'POST',
@@ -825,7 +906,7 @@ test('malformed dispatch is corrected before one worker starts; an exhausted req
     attempts = 0,
     runs = 0,
     recover = false;
-  const host = new Offices(dir, dir, async (agent, root, prompt, work) => {
+  const host = makeOffices(dir, dir, async (agent, root, prompt, work) => {
     if (work) {
       runs++;
       assert.equal(agent.ID, workerID);
@@ -926,7 +1007,7 @@ test('agent workspace mode and portrait persist through edits and restarts', (t)
   const { Offices } = require('../dist/office');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-profile-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const host = new Offices(dir, dir);
+  const host = makeOffices(dir, dir);
   const office = host.list[0];
   const edit = (agent) =>
     host.change({ Action: 'agent', OfficeID: office.ID, Revision: office.Revision, Agent: agent });
@@ -940,7 +1021,7 @@ test('agent workspace mode and portrait persist through edits and restarts', (t)
   edit({ ...office.Agents[0], Avatar:0, Description:'Review release evidence', Goals:'Verify release readiness' });
   edit({ Engine:'Codex', Name:'Designer', Avatar:15 });
   host.stop();
-  const reopened = new Offices(dir, dir);
+  const reopened = makeOffices(dir, dir);
   const stored = reopened.list[0].Agents[1];
   assert.equal(stored.Workspace, 'worktree');
   assert.equal(stored.Avatar, chosen);
@@ -974,7 +1055,7 @@ test('schedules catch up once after restart; preview and skipped conditions run 
     calls.push(args);
     return '{"Reply":"OK"}';
   };
-  let h = new Offices(dir, dir, runner);
+  let h = makeOffices(dir, dir, runner);
   t.after(() => {
     h.stop();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -999,7 +1080,7 @@ test('schedules catch up once after restart; preview and skipped conditions run 
   const state = JSON.parse(fs.readFileSync(file));
   state[0].Automations[0].Next = Date.now() - 2 * 3600000;
   fs.writeFileSync(file, JSON.stringify(state));
-  h = new Offices(dir, dir, runner);
+  h = makeOffices(dir, dir, runner);
   o = h.list[0];
   const r = o.Automations[0];
   assert.equal(r.History.filter((x) => x.Outcome === 'Missed schedule').length, 1);
@@ -1019,7 +1100,7 @@ test('report instructions attach to the scheduled worker review and task complet
   const { Offices } = require('../dist/office');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-hooks-'));
   const calls = [];
-  const h = new Offices(dir, dir, async (agent, _, prompt, worker) => {
+  const h = makeOffices(dir, dir, async (agent, _, prompt, worker) => {
     calls.push({ agent: agent.ID, worker, prompt });
     if (worker) return '{"Report":"Fixed and tested","ChangedFiles":["src/worker.ts"]}';
     const s = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1));
@@ -1062,7 +1143,7 @@ test('blocked reminders fire once per blocked period and turn rules avoid self-t
   const { Offices } = require('../dist/office');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-blocked-'));
   let calls = 0;
-  const h = new Offices(dir, dir, async () => {
+  const h = makeOffices(dir, dir, async () => {
     calls++;
     return '{"Reply":"OK"}';
   });
@@ -1109,7 +1190,10 @@ test('paired phone can preview, save, pause and delete a rule in one office', as
     });
   const { code } = await (await request('pair', url.hash.slice(9), {})).json();
   const { token } = await (await request('redeem', '', { code })).json();
-  let [o] = await (await request('state', token)).json();
+  const setup = await request('change', token, { Action: 'office', Name: 'Test office', Root: dir,
+    Lead: { Name: 'Orchestrator', Engine: 'Custom', Command: process.execPath } });
+  assert.equal(setup.status, 200);
+  let [o] = await setup.json();
   const Rule = {
     Name: 'Weekly review',
     When: 'weekly',
@@ -1164,7 +1248,7 @@ test('handoff limit asks for direction on the assigned task and resumes through 
   const runner = async (_a, _cwd, prompt) => prompt.includes('Resume from these checkpoints')
     ? JSON.stringify({ Task: { ...task, Status: 'Done' }, Reply: 'Closed as requested.' })
     : JSON.stringify({ Task: task, Dispatch: true });
-  let host = new Offices(dir, dir, runner);
+  let host = makeOffices(dir, dir, runner);
   t.after(() => host.stop());
   let office = host.list[0];
   host.change({ Action:'agent', OfficeID:office.ID, Revision:office.Revision, Agent:{Name:'Matt', Engine:'Codex'} });
@@ -1187,7 +1271,7 @@ test('handoff limit asks for direction on the assigned task and resumes through 
   delete office.Inbox.at(-1).QuestionID;
   fs.writeFileSync(path.join(dir,'offices.json'), JSON.stringify([office]));
   for (let i=0;i<2;i++) {
-    host = new Offices(dir,dir,runner);
+    host = makeOffices(dir,dir,runner);
     office = host.list[0];
     assert.equal(office.Questions.length,1);
     if (i===0) host.stop();
@@ -1209,7 +1293,7 @@ test('resumed office reviews use acknowledged deltas and retain the exact agent 
     session.record('owned-session','turn-'+calls.length);
     return '{"Reply":"Recorded."}';
   };
-  let host=new Offices(dir,dir,runner);
+  let host=makeOffices(dir,dir,runner);
   t.after(()=>host.stop());
   async function send(text) {
     const o=host.list[0];
@@ -1222,7 +1306,7 @@ test('resumed office reviews use acknowledged deltas and retain the exact agent 
   assert.equal(calls[0].session,undefined);
   assert.equal(calls[0].snapshot.agents.length,1);
   host.stop();
-  host=new Offices(dir,dir,runner);
+  host=makeOffices(dir,dir,runner);
   await send('second-message');
   assert.equal(calls[1].session,'owned-session');
   assert(!calls[1].snapshot.inbox.some(m=>m.Text==='first-message'));
@@ -1247,7 +1331,7 @@ test('restart applies a recorded result once, resumes unsent work, and asks abou
       if(worker) {executions++; return 'completed fixture';}
       return '{"Reply":"Reviewed."}';
     };
-    let host=new Offices(dir,dir,runner);
+    let host=makeOffices(dir,dir,runner);
     let o=host.list[0];
     host.stop();
     const task={ID:'work',Title:'Simulate external action',Brief:'Single execution',Status:'In-Progress',Assignee:o.Lead};
@@ -1260,7 +1344,7 @@ test('restart applies a recorded result once, resumes unsent work, and asks abou
     o.Flight={run:'run',board:'',sent:state!=='unsent',...(state==='recorded'?{reply:'completed fixture'}:{})};
     fs.writeFileSync(path.join(dir,'offices.json'),JSON.stringify([o]));
     for(let pass=0;pass<2;pass++){
-      host=new Offices(dir,dir,runner);
+      host=makeOffices(dir,dir,runner);
       o=host.list[0];
       for(let n=0;n<100 && (o.Running||o.Queue.length);n++) await new Promise(r=>setTimeout(r,5));
       host.stop();
