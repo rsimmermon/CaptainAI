@@ -9,5 +9,7 @@ release/
 offices.json
 offices.json.tmp
 attachments/
+.DS_Store
+.serena/
 *.pem
 *.key

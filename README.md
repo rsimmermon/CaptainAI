@@ -39,6 +39,8 @@ Codex and Claude keep their processes available between turns. The orchestrator 
 
 Sign in to Claude Code or Codex on the host and make the CLI available to the desktop process. Use model names and effort settings supported by your installed CLI. A blank model or effort uses the CLI default. Claude uses its configured noninteractive permissions. Codex workers use its workspace-write sandbox. Agent processes inherit the host account's environment.
 
+The context meter shows the last reported model window usage, including instructions and tool definitions. Claude orchestrator turns exclude configured MCP servers so an unrelated tool catalog does not fill the office context; Claude workers retain their usual MCP setup. After this launch setting changes, an existing orchestrator starts a fresh provider session on its next turn and receives the saved office history as a checkpoint.
+
 For another installed agent, choose **Custom**, enter an executable and put one argument on each line. Arguments support `{model}`, `{effort}`, `{root}` and `{prompt}`. The host also writes the prompt to stdin and reads the response from stdout. Use a wrapper for an engine that only offers an interactive terminal. A custom orchestrator must follow the JSON decision format included in its prompt. A worker may return plain text or a JSON envelope such as:
 
 ```json

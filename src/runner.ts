@@ -46,7 +46,7 @@ export function commandFor(
       '--permission-mode',
       worker ? 'acceptEdits' : 'dontAsk',
     ];
-    if (!worker) args.push('--tools', files.some((f) => !f.image) ? 'Read' : '');
+    if (!worker) args.push('--strict-mcp-config', '--tools', files.some((f) => !f.image) ? 'Read' : '');
     const directories = new Set(files.filter((f) => !f.image).map((f) => dirname(f.path)));
     for (const directory of directories) args.push('--add-dir', directory);
     if (files.some((f) => f.image)) args.push('--input-format', 'stream-json');

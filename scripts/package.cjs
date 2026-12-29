@@ -34,6 +34,8 @@ if (mac) {
     ['CFBundleName', 'CaptainAI'],
     ['CFBundleDisplayName', 'CaptainAI'],
     ['CFBundleIdentifier', 'app.captainai.desktop'],
+    ['CFBundleShortVersionString', manifest.version],
+    ['CFBundleVersion', manifest.version],
   ])
     execFileSync('plutil', ['-replace', key, '-string', value, plist]);
   if (spawnSync('plutil', ['-extract', 'CFBundleIconName', 'raw', plist]).status === 0)

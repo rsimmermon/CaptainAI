@@ -310,6 +310,38 @@ test('CLI presets preserve model and effort as individual arguments', () => {
     assert.ok(cmd.args.includes('model-x'));
     assert.ok(cmd.args.some((v) => v.includes('high')));
   }
+  const manager = commandFor({ Engine: 'Claude', Model: '', Effort: '' }, '.', 'prompt', false);
+  const worker = commandFor({ Engine: 'Claude', Model: '', Effort: '' }, '.', 'prompt', true);
+  assert.ok(manager.args.includes('--strict-mcp-config'));
+  assert.equal(worker.args.includes('--strict-mcp-config'), false);
+});
+
+test('Claude orchestrator drops a saved broad-tool session and uses the office checkpoint', async (t) => {
+  const { Offices } = require('../dist/office');
+  const { fingerprint } = require('../dist/sessions');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-claude-context-'));
+  const calls = [];
+  const host = new Offices(dir, dir, async (agent, root, prompt, worker, usage, signal, activity, files, session) => {
+    calls.push({ sessionID: session?.id, snapshot: JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1)) });
+    usage('120 / 1,000,000 tokens');
+    return '{"Reply":"Ready."}';
+  });
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  host.change({ Action: 'office', Name: 'Claude office', Root: dir,
+    Lead: { Name: 'Orchestrator', Engine: 'Claude' } });
+  const office = host.list[0], lead = office.Agents[0];
+  lead.Context = '829,376 / 1,000,000 tokens';
+  office.Sessions = { [lead.ID + '/office']: {
+    scope: fingerprint([lead.Engine, office.Root, lead.Model, lead.Command, lead.Args, lead.Workspace]),
+    id: 'old-session',
+  } };
+  host.change({ Action: 'message', OfficeID: office.ID, Text: 'Start with a clean tool list.' });
+  for (let i = 0; i < 100 && (!calls.length || office.Running); i++)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].sessionID, undefined);
+  assert.equal(calls[0].snapshot.agents.length, 1);
+  assert.equal(lead.Context, '120 / 1,000,000 tokens');
 });
 
 test('follow-ups wait in FIFO order, can be withdrawn, and stay attached to a renamed agent', async (t) => {

@@ -1015,10 +1015,14 @@ export class Offices {
       const startingBoard = flight?.board || boardVersion();
       const lane = a.ID + (j.Kind === 'work' ? '/work' : '/office');
       const key = o.ID + '/' + lane;
-      const scope = fingerprint([a.Engine, cwd, a.Model, a.Command, a.Args, a.Workspace]);
+      const scope = fingerprint([
+        a.Engine, cwd, a.Model, a.Command, a.Args, a.Workspace,
+        ...(a.Engine === 'Claude' && j.Kind !== 'work' ? ['strict-mcp-config'] : []),
+      ]);
       const sessions = (o.Sessions ??= {});
       if (sessions[lane] && sessions[lane].scope !== scope) {
         delete sessions[lane];
+        a.Context = '';
         releaseSession(key);
         releaseClaude(key);
       }

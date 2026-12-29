@@ -478,7 +478,7 @@ function contextMeter(a) {
   const used = contextPercent(a.Context);
   const label = used === null ? 'Unavailable' : used + '%';
   return (
-    '<span class="ctx-meter" title="Context usage: ' +
+    '<span class="ctx-meter" title="Last reported model context, including instructions and tool definitions: ' +
     label +
     '"><span class="ctx-track" ' +
     (used === null
