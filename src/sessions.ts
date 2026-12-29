@@ -10,6 +10,11 @@ export interface StoredSession {
   scope: string;
   id: string;
   cursor?: Cursor;
+  usage?: string;
+  compacted?: boolean;
+  started?: number;
+  task?: string;
+  handoff?: string;
 }
 export interface SessionTurn {
   key: string;

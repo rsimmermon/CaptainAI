@@ -104,6 +104,26 @@ class CodexServer {
     this.pending.clear();
     this.onExit?.(error);
   }
+  async compact(threadId: string, cwd: string) {
+    this.timer = setTimeout(() => this.close(Error('Codex compaction timed out.')), 30 * 60_000);
+    await this.ready;
+    const resumed = await this.request('thread/resume', { threadId, cwd, approvalPolicy: 'never', sandbox: 'read-only' });
+    if (resumed.thread?.id !== threadId) throw Error('Unexpected Codex thread identity.');
+    let compactTurn: string | undefined;
+    const finished = new Promise<void>((resolve, reject) => {
+      this.onExit = reject;
+      this.onEvent = (method, p) => {
+        if (p?.threadId !== threadId) return;
+        if ((method === 'item/completed' && p.item?.type === 'contextCompaction') ||
+            method === 'thread/compacted') compactTurn = p.turnId;
+        if (method === 'turn/completed') {
+          if (p.turn?.status === 'completed' && compactTurn && p.turn.id === compactTurn) resolve();
+          else reject(Error(p.turn?.error?.message || 'Codex did not confirm compaction.'));
+        }
+      };
+    });
+    await Promise.all([this.request('thread/compact/start', { threadId }), finished]);
+  }
   async readResult(threadId: string, turnId: string) {
     this.timer = setTimeout(() => this.close(Error('Session read timed out.')), 10000);
     await this.ready;
@@ -247,6 +267,17 @@ export async function readCodexResult(
   const server = new CodexServer('recovery/' + turn, 'Recovery', cwd, signal);
   try {
     return await server.readResult(thread, turn);
+  } finally {
+    server.close();
+  }
+}
+
+export async function compactCodex(key: string, name: string, cwd: string, thread: string, signal: AbortSignal) {
+  releaseSession(key);
+  signal.throwIfAborted();
+  const server = new CodexServer(key, name, cwd, signal);
+  try {
+    await server.compact(thread, cwd);
   } finally {
     server.close();
   }

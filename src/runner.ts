@@ -9,7 +9,7 @@ import { codexContext } from './context';
 
 import { claudeTurn, claudeLaunchArgs } from './claude-session';
 import type { SessionTurn } from './sessions';
-import { codexTurn, runningAgents } from './codex-server';
+import { compactCodex, codexTurn, runningAgents } from './codex-server';
 export { runningAgents } from './codex-server';
 
 export type Runner = (
@@ -270,3 +270,13 @@ export const runAgent: Runner = (
       else reject(Error('CLI returned no final message.'));
     });
   });
+
+export async function compactSession(agent: Agent, cwd: string, key: string, id: string, focus: string, signal: AbortSignal) {
+  if (agent.Engine === 'Codex') return compactCodex(key, agent.Name, cwd, id, signal);
+  if (agent.Engine !== 'Claude') throw Error('This adapter has no persistent session to compact.');
+  const { executable, args } = commandFor(agent, cwd, '', false, [], true);
+  const input = JSON.stringify({ type: 'user', message: { role: 'user', content: '/compact ' + focus } }) + '\n';
+  await claudeTurn(agent.Name, executable, args, cwd, {
+    key, id, keepWarm: false, record() {}, unavailable() {},
+  }, input, false, signal, { compact: true, usage() {}, activity() {} });
+}

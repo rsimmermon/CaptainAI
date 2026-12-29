@@ -27,6 +27,8 @@ async function verify(win) {
     for (const type of ['keyDown', 'keyUp'])
       wc.sendInputEvent({ type, keyCode: key, modifiers: ['control'] });
   };
+  await run('change(' + JSON.stringify({ Action: 'office', Name: 'Clipboard test', Root: tmp,
+    Lead: { Name: 'Lead', Engine: 'Codex' } }) + ')');
   await until(() => run("Boolean(document.querySelector('#message'))"));
   win.focus();
   wc.focus();
@@ -39,7 +41,7 @@ async function verify(win) {
   chord('V');
   await until(() => run("promptBox.value==='copy line one\\nline two'"));
   await run(
-    "document.querySelector('[data-page=Inbox]').click();document.activeElement.blur();const msg=document.querySelector('[data-body]');const range=document.createRange();range.selectNodeContents(msg);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range)",
+    "document.querySelector('[data-page=Conversations]').click();document.activeElement.blur();const msg=document.querySelector('[data-body]');const range=document.createRange();range.selectNodeContents(msg);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range)",
   );
   chord('C');
   await until(async () => (await clipboard.readText()) === 'Office opened.');

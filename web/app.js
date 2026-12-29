@@ -5,6 +5,11 @@ const esc = (value) =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
   );
 const paths = {
+  Edit: 'M4 20l4-1 12-12-3-3L5 16z M14 7l3 3',
+  Pause: 'M8 5v14 M16 5v14',
+  Enable: 'M7 4l12 8-12 8z',
+  Delete: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 10v7 M14 10v7',
+  Session: 'M5 5h14v11H9l-4 4z',
   Home: 'M3 10 12 3l9 7v10h-6v-7H9v7H3z',
   Tasks: 'M3 4h18v16H3z M9 4v16 M15 4v16',
   Conversations: 'M3 14l3-9h12l3 9v5H3z M3 14h5l2 3h4l2-3h5',
@@ -14,6 +19,9 @@ const paths = {
 };
 const icon = (key) =>
   '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="' + paths[key] + '"/></svg>';
+function cardAction(action, id, glyph, label = glyph) {
+  return '<button type="button" data-' + action + '="' + esc(id) + '">' + icon(glyph) + esc(label) + '</button>';
+}
 const stages = ['To-Do', 'In-Progress', 'Blocked', 'Needs-Input', 'Done'];
 const colors = ['#8e9c91', '#518fbc', '#b76552', '#c29233', '#4e8c67'];
 let offices = [],
@@ -24,11 +32,15 @@ let offices = [],
   revision = '',
   modalAction,
   timer;
+const windowParams = new URLSearchParams(location.search);
+const managingOffices = windowParams.get('view') === 'manage';
+let selectedOffice = windowParams.get('office') ?? localStorage.getItem('captain-office');
+let managerPopup;
 const credentials = new URLSearchParams(location.hash.slice(1));
 async function connect() {
   const admin = credentials.get('desktop'),
     code = credentials.get('pair');
-  if (admin || code) history.replaceState(null, '', location.pathname);
+  if (admin || code) history.replaceState(null, '', location.pathname + (location.search || ''));
   if (admin) {
     localStorage.setItem('captain-token', admin);
     localStorage.setItem('captain-admin', 'yes');
@@ -65,9 +77,9 @@ async function api(change, route) {
 }
 function update(list) {
   offices = list;
-  office = list.find((o) => o.ID === localStorage.getItem('captain-office'));
+  office = list.find((o) => o.ID === selectedOffice);
   $('#connection').textContent = 'Host connected';
-  if (!office || page === 'Offices') {
+  if (managingOffices || !office || page === 'Offices') {
     const next = 'choose:' + list.map((o) => o.ID + ':' + o.Name + ':' + o.Revision + ':' + Boolean(o.Running)).join('|');
     if (next !== revision) {
       revision = next;
@@ -75,6 +87,9 @@ function update(list) {
     }
     return;
   }
+  if (typeof history !== 'undefined' && !location.search)
+    history.replaceState(null, '', '/?office=' + encodeURIComponent(office.ID));
+  document.title = office.Name + ' · CaptainAI';
   for (const k of ['Tasks', 'Queue', 'Inbox', 'Questions']) office[k] ??= [];
   $('#crumb').textContent = office.Name;
   const next =
@@ -120,11 +135,12 @@ async function refresh() {
 }
 async function change(values) {
   const result = await api({ OfficeID: office?.ID, Revision: office?.Revision, ...values });
-  if (values.Action === 'office') {
-    localStorage.setItem('captain-office', result.at(-1).ID);
+  if (values.Action === 'office' && !managingOffices) {
+    selectOfficeForWindow(result.at(-1).ID);
     page = 'Home';
-  } else if (values.Action === 'deleteOffice' && localStorage.getItem('captain-office') === values.OfficeID) {
-    localStorage.removeItem('captain-office');
+  } else if (values.Action === 'deleteOffice' && selectedOffice === values.OfficeID) {
+    selectedOffice = '';
+    if (localStorage.getItem('captain-office') === values.OfficeID) localStorage.removeItem('captain-office');
     page = 'Offices';
   }
   update(result);
@@ -186,11 +202,54 @@ function select(name, label, options, value) {
   );
 }
 function openOfficeMenu() {
-  page = 'Offices';
-  revision = '';
-  update(offices);
+  if (managerPopup && !managerPopup.closed) return managerPopup.focus();
+  managerPopup = window.open('/?view=manage&office=' + encodeURIComponent(office?.ID || ''),
+    '_blank', 'popup,width=740,height=720');
+  if (managerPopup) managerPopup.focus();
+  else toast('Allow the Manage Offices popup to open.');
 }
+function selectOfficeForWindow(id) {
+  selectedOffice = id;
+  localStorage.setItem('captain-office', id);
+  if (typeof history !== 'undefined') history.replaceState(null, '', '/?office=' + encodeURIComponent(id));
+}
+function openManagedOffice(id) {
+  if (!window.opener || window.opener.closed) {
+    location.replace('/?office=' + encodeURIComponent(id));
+    return;
+  }
+  if (id === office?.ID) return window.close();
+  const replace = () => {
+    window.opener.postMessage({type:'captain-select-office', id}, location.origin);
+    window.close();
+  };
+  if (!office) return replace();
+  const target = offices.find(o => o.ID === id);
+  dialog('Open ' + target.Name + '?',
+    '<p>' + esc(office.Name) + ' is currently displayed. Choose where to open ' + esc(target.Name) + '.</p>' +
+    '<div class="office-card-actions"><button type="button" class="outline" id="office-add-window">Open in another window</button>' +
+    '<button type="button" id="office-open-cancel">Cancel</button></div>',
+    'Replace current office', replace);
+  $('#office-open-cancel').onclick = () => $('#dialog').close();
+  $('#office-add-window').onclick = () => {
+    const added = window.open('/?office=' + encodeURIComponent(id), '_blank');
+    if (!added) { $('#formerror').textContent = 'Allow the new office window to open.'; return; }
+    added.focus();
+    window.close();
+  };
+}
+if (typeof window !== 'undefined') window.addEventListener?.('message', e => {
+  if (!managerPopup || e.source !== managerPopup || e.origin !== location.origin ||
+      e.data?.type !== 'captain-select-office' || typeof e.data.id !== 'string') return;
+  // The manager may have just created this office ahead of this window's next poll.
+  chooseOffice(e.data.id);
+  void refresh();
+});
 function renderOfficeChooser() {
+  if (managingOffices) {
+    document.body.classList.add('office-manager-window');
+    document.title = 'Manage Offices · CaptainAI';
+  }
   homeObserver?.disconnect();
   resizingHome = false;
   $('#crumb').textContent = 'Workspace';
@@ -203,14 +262,16 @@ function renderOfficeChooser() {
       : 'Choose a project folder, configure an orchestrator, and name your office.') + '</p>' +
     '<div class="office-menu-list">' + offices.map((o) =>
       '<div class="office-card"><div><strong>' + esc(o.Name) + '</strong>' +
-      (o.ID === office?.ID ? '<span class="micro">OPEN</span>' : '') +
+      (o.ID === office?.ID ? '<span class="office-current">Currently displayed</span>' : '') +
       '<small>' + esc(o.Root) + '</small></div><div class="office-card-actions">' +
       '<button type="button" class="outline" data-office-option="' + esc(o.ID) + '">Open</button>' +
       '<button type="button" class="outline" data-office-properties="' + esc(o.ID) + '">Properties</button>' +
       '<button type="button" class="outline" data-office-remove="' + esc(o.ID) + '"' +
       (o.Running ? ' disabled title="Wait for the current run to finish"' : '') + '>Delete</button>' +
       '</div></div>').join('') +
-    '<button type="button" class="primary" data-office-option="+">Open a new office</button></div></div>';
+    '<div class="office-card-actions"><button type="button" class="primary" data-office-option="+">Open a new office</button>' +
+    (managingOffices ? '<button type="button" class="outline" id="office-manager-cancel">Cancel</button>' : '') +
+    '</div></div></div>';
 }
 function openOfficeSetup() {
   let step = 0;
@@ -313,8 +374,7 @@ function showOfficeProperties(target) {
       Revision: target.Revision, Name: v.Name }));
   $('#office-lead-settings').onclick = () => {
     $('#dialog').close();
-    chooseOffice(target.ID);
-    editAgent(lead);
+    editAgent(lead, target);
   };
   $('#office-delete').onclick = () => { $('#dialog').close(); confirmOfficeDeletion(target); };
 }
@@ -330,7 +390,8 @@ function confirmOfficeDeletion(target) {
 function chooseOffice(key) {
   if (key === 'properties') return showOfficeProperties(office);
   if (key === '+') return openOfficeSetup();
-  localStorage.setItem('captain-office', key);
+  if (managingOffices) return openManagedOffice(key);
+  selectOfficeForWindow(key);
   page = 'Home';
   update(offices);
 }
@@ -394,7 +455,7 @@ function title(name, sub, action = '') {
 }
 let sessionID = '',
   inboxRecipient = '';
-const sourceMessages = new Set(),
+const expandedTurns = new Set(),
   sending = new Set(),
   scrollPositions = new Map();
 function recipient() {
@@ -620,14 +681,11 @@ function rosterRow(a, compact) {
           .join('') +
         '</div>'
       : '') +
-    '<div class="roster-actions"><button data-edit="' +
-    id +
-    '">' + (lead ? 'Orchestrator settings' : 'Edit') + '</button>' +
-    (lead ? '' : '<button data-delete="' + id + '">Delete</button>') +
-    '<button class="outline" data-session="' +
-    id +
-    '">Open session</button></div>' +
-    (lead ? '<div class="session roster-compose">' + composer() + '</div>' : '') +
+    '<div class="card-actions">' +
+    cardAction('edit', a.ID, 'Edit', lead ? 'Orchestrator settings' : 'Edit') +
+    (lead ? '' : cardAction('delete', a.ID, 'Delete')) +
+    cardAction('session', a.ID, 'Session', 'Open session') +
+    '</div>' +
     '</article>'
   );
 }
@@ -647,7 +705,7 @@ function paintNavigation() {
         '</div><p class="roster-empty" hidden>No matching agents</p>'
       : '') +
     '</section>';
-  const links = Object.keys(paths)
+  const links = ['Home', 'Tasks', 'Conversations', 'Automations', 'Agents']
     .map((k) => {
       const active = k === page || (page === 'Session' && k === 'Agents');
       const link =
@@ -928,22 +986,16 @@ function composer() {
   );
 }
 function messageRow(e, index) {
-  const raw = sourceMessages.has(office.ID + '/' + index);
+  const expanded = expandedTurns.has(office.ID + '/' + index);
   const question = e.QuestionID && office.Questions?.find((q) => q.ID === e.QuestionID);
   return (
-    '<article class="session-message ' +
-    (e.From === 'You' ? 'outgoing' : 'incoming') +
-    '"><div class="session-byline"><strong>' +
-    esc(e.From) +
-    '</strong> → ' +
-    esc(e.To) +
-    ' · ' +
+    '<article class="session-message ' + (e.From === 'You' ? 'outgoing' : 'incoming') + '">' +
+    '<h3 class="turn-heading"><strong>' + esc(e.From) +
+    '</strong><span class="turn-route"><span aria-hidden="true">→</span> ' + esc(e.To) +
+    '</span><time datetime="' + esc(e.Time) + '">' +
     esc(new Date(e.Time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) +
-    '</div><div class="chat-bubble ' +
-    (raw ? 'is-source' : 'is-markdown') +
-    '" data-body="' +
-    index +
-    '"></div>' +
+    '</time></h3><div class="turn-body" id="turn-body-' + index + '" data-expanded="' + expanded +
+    '"><div class="chat-bubble is-markdown" data-body="' + index + '"></div></div>' +
     (e.Attachments || [])
       .map(
         (f) =>
@@ -960,11 +1012,7 @@ function messageRow(e, index) {
         index +
         '">Retry original request</button></p>'
       : '') +
-    '<div class="message-actions"><button data-format="' +
-    index +
-    '">' +
-    (raw ? 'Render Markdown' : 'View source') +
-    '</button>' +
+    '<div class="message-actions">' +
     (question
       ? '<button data-session="' +
         esc(question.AgentID) +
@@ -989,7 +1037,9 @@ function messageRow(e, index) {
         esc(office.Tasks.find((t) => t.ID === e.TaskID)?.Title || 'Task') +
         '</button>'
       : '') +
-    '</div></article>'
+    '</div><button hidden type="button" class="turn-toggle" data-turn="' + index +
+    '" aria-controls="turn-body-' + index + '" aria-expanded="' + expanded + '">' +
+    (expanded ? 'Show Less' : 'Show More') + '</button></article>'
   );
 }
 function transcript(a, all = false) {
@@ -1008,6 +1058,12 @@ function transcript(a, all = false) {
       : '') +
     '</div>'
   );
+}
+let turnObserver;
+function measureTurn(body) {
+  const button = body.closest('.session-message').querySelector('.turn-toggle');
+  const previewHeight = parseFloat(getComputedStyle(body).lineHeight) * 3;
+  button.hidden = body.getBoundingClientRect().height <= previewHeight + 0.5;
 }
 let resizingHome = false;
 let homeObserver;
@@ -1072,11 +1128,13 @@ function bindHomeDivider() {
   homeObserver.observe(group);
 }
 function render() {
+  turnObserver?.disconnect();
   homeObserver?.disconnect();
   resizingHome = false;
   const questionFocus = document.activeElement?.closest('.question-card')
     ? document.activeElement
     : null;
+  const focusedTurn = document.activeElement?.dataset?.turn;
   const dividerFocused = document.activeElement?.id === 'home-divider';
   if (page === 'Session' && !office.Agents.some((a) => a.ID === sessionID)) page = 'Agents';
   for (const pane of document.querySelectorAll('[data-board-scroll]')) {
@@ -1236,10 +1294,17 @@ function render() {
     if (dividerFocused) $('#home-divider').focus({ preventScroll: true });
   }
   document.querySelectorAll('[data-body]').forEach((node) => {
-    const i = Number(node.dataset.body),
-      text = office.Inbox[i].Text;
-    if (sourceMessages.has(office.ID + '/' + i)) node.textContent = text;
-    else Transcript.appendMessageText(node, text, true);
+    Transcript.appendMessageText(node, office.Inbox[Number(node.dataset.body)].Text, true);
+  });
+  const bodies = document.querySelectorAll('[data-body]');
+  if (bodies.length) {
+    turnObserver ??= new ResizeObserver(entries => {
+      for (const entry of entries) if (entry.target.isConnected) measureTurn(entry.target);
+    });
+  }
+  bodies.forEach(node => {
+    measureTurn(node);
+    turnObserver.observe(node);
   });
   for (const pane of document.querySelectorAll('[data-board-scroll]')) {
     const offset = scrollPositions.get(pane.dataset.boardScroll) || 0;
@@ -1251,6 +1316,8 @@ function render() {
     const y = scrollPositions.get(scroll.dataset.scroll);
     scroll.scrollTop = Number.isFinite(y) ? y : scroll.scrollHeight;
   }
+  if (focusedTurn !== undefined && oldScroll?.dataset.scroll === scroll?.dataset.scroll)
+    scroll?.querySelector('[data-turn="' + focusedTurn + '"]')?.focus({ preventScroll: true });
   if ($('#recipient'))
     $('#recipient').onchange = (e) => {
       inboxRecipient = e.target.value;
@@ -1436,10 +1503,10 @@ function avatarPicker(current, agents = office?.Agents || []) {
       label + '" value="' + i + '"' + (i === selected ? ' checked' : '') + '>' + portrait({Avatar:i}) + '</label>').join('') +
     '</div></fieldset>';
 }
-async function editAgent(a = { Effort: 'medium' }) {
-  const id = office.ID,
-    rev = office.Revision;
-  const lead = Boolean(a.ID && a.ID === office.Lead);
+async function editAgent(a = { Effort: 'medium' }, target = office) {
+  const id = target.ID,
+    rev = target.Revision;
+  const lead = Boolean(a.ID && a.ID === target.Lead);
   dialog(
     lead ? 'Orchestrator settings' : a.ID ? 'Edit agent' : 'New agent',
     '<p id="discovering" role="status">Checking engines on the office host…</p>',
@@ -1452,13 +1519,13 @@ async function editAgent(a = { Effort: 'medium' }) {
   $('#submit').disabled = true;
   try {
     const engines = await api(null, '/api/engines');
-    if (!loading.isConnected || !$('#dialog').open || office.ID !== id) return;
+    if (!loading.isConnected || !$('#dialog').open || (!managingOffices && office?.ID !== id)) return;
     const available = engines.map((e) => [e.engine, e.engine]);
     available.push(['Custom', 'Other installed executable…']);
     const missing = a.ID && !available.some(([key]) => key === a.Engine);
     if (missing) available.unshift(['', 'Choose an installed engine']);
     $('#fields').innerHTML =
-      '<div class="agent-fields">' + avatarPicker(a.Avatar) +
+      '<div class="agent-fields">' + avatarPicker(a.Avatar, target.Agents) +
       field('Name', 'Name', a.Name, true) +
       (lead ? field('Role', 'Role title', a.Role ?? 'Orchestrator') :
         select('Role', 'Role template', [['', 'Custom role'], ...Object.keys(roleTemplates).map(k => [k,k])], a.Role || '')) +
@@ -1561,6 +1628,7 @@ async function editAgent(a = { Effort: 'medium' }) {
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('button');
   if (!btn) return;
+  if (btn.id === 'office-manager-cancel') return window.close();
   if (btn.id === 'office-menu') return openOfficeMenu();
   if (btn.dataset.officeOption) {
     if ($('#dialog').open) $('#dialog').close();
@@ -1631,11 +1699,18 @@ document.addEventListener('click', (e) => {
     revision = '';
     update(offices);
   }
-  if (btn.dataset.format !== undefined) {
-    const key = office.ID + '/' + btn.dataset.format;
-    if (sourceMessages.has(key)) sourceMessages.delete(key);
-    else sourceMessages.add(key);
-    render();
+  if (btn.dataset.turn !== undefined) {
+    const index = Number(btn.dataset.turn);
+    const key = office.ID + '/' + index;
+    const expanded = !expandedTurns.has(key);
+    const row = btn.closest('.session-message');
+    const panel = row.querySelector('.turn-body');
+    if (expanded) expandedTurns.add(key);
+    else expandedTurns.delete(key);
+    panel.dataset.expanded = String(expanded);
+    btn.setAttribute('aria-expanded', String(expanded));
+    btn.textContent = expanded ? 'Show Less' : 'Show More';
+    return;
   }
   if (btn.dataset.withdraw) {
     btn.disabled = true;

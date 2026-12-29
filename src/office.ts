@@ -1,4 +1,4 @@
-import { makeRule, nextTime, record, skipReason, type Rule, type Signal } from './automations';
+import { contextTrigger, seedOfficeRules, makeRule, nextTime, record, skipReason, type Rule, type Signal } from './automations';
 import { localExecutable } from './catalog';
 import { agentWorktree } from './worktree';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -17,7 +17,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { changedRows, fingerprint, type SessionTurn, type StoredSession } from './sessions';
 import { claudeWarm, releaseClaude } from './claude-session';
 import { codexWarm, readCodexResult, releaseSession } from './codex-server';
-import { runAgent, type Runner } from './runner';
+import { compactSession, runAgent, type Runner } from './runner';
 
 import {
   objectReply,
@@ -97,7 +97,9 @@ interface Job {
   AgentID: string;
   TaskID: string;
   Brief: string;
-  Kind: 'review' | 'work' | 'chat';
+  Kind: 'review' | 'work' | 'chat' | 'compact';
+  SessionNote?: string;
+  Compact?: { lane: string; session: string; trigger: 'turn' | 'timer' };
   Depth: number;
 }
 export interface Office {
@@ -108,6 +110,9 @@ export interface Office {
   Revision: number;
   Agents: Agent[];
   Automations: Rule[];
+  ContextRuleSeeded?: boolean;
+  OfficeRulesSeeded?: boolean;
+  SessionNotes?: Record<string, string>;
   Questions: OfficeQuestion[];
   Tasks: Task[];
   Inbox: Message[];
@@ -420,6 +425,7 @@ export class Offices {
     dir: string,
     _root: string,
     private runner: Runner = runAgent,
+    private compact = compactSession,
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.path = join(dir, 'offices.json');
@@ -428,7 +434,7 @@ export class Offices {
       o.Automations ??= [];
       for (const t of o.Tasks) if (t.Status === 'Blocked') t.BlockedSince ??= Date.now();
       o.Questions ??= [];
-      let migrated = false;
+      let migrated = seedOfficeRules(o);
       for (const a of o.Agents) {
         if (a.ID === o.Lead) {
           for (const key of ['Role', 'Description', 'Goals'] as const) {
@@ -483,7 +489,9 @@ export class Offices {
         this.save(o);
       }
       if (o.Running) {
-        if (o.Flight && o.Flight.run === o.Running.RunID) {
+        if (o.Running.Kind === 'compact') {
+          this.finishAutomation(o, o.Running, 'Compaction interrupted');
+        } else if (o.Flight && o.Flight.run === o.Running.RunID) {
           // Preserve the dispatch record until the recovered result is committed.
           o.Queue.unshift(o.Running);
         } else {
@@ -554,13 +562,100 @@ export class Offices {
       if (r.Enabled && r.When === s.when)
         target = this.applyRule(o, r, s, Date.now(), target, ancestry) ?? target;
   }
+  private queueCompact(o: Office, r: Rule, lane: string, trigger: 'turn' | 'timer', now: number, due?: number) {
+    const stored = o.Sessions?.[lane];
+    const agent = o.Agents.find(a => a.ID === lane.split('/')[0]);
+    if (!stored || stored.compacted || !agent || agent.Engine === 'Custom' ||
+        (r.Agent && agent.ID !== r.Agent) || contextTrigger(r, stored.usage, agent.Model) !== trigger) return;
+    const signal: Signal = { when: 'context', agent: agent.ID, due };
+    const reason = skipReason(o, r, signal);
+    if (reason) { record(r, signal, 'Skipped', reason, now); return; }
+    if (o.Running?.Compact?.lane === lane) return;
+    const pending = o.Queue.find(j => j.Compact?.lane === lane);
+    if (pending) {
+      if (trigger !== 'turn' || pending.Compact?.trigger !== 'timer') return;
+      this.finishAutomation(o, pending, 'Superseded by turn-end reading');
+      o.Queue.splice(o.Queue.indexOf(pending), 1);
+    }
+    const detail = agent.Name + ' · ' + lane.split('/')[1] + ' · ' + (stored.usage || 'No usage reading');
+    const run = record(r, signal, 'Queued for compaction', detail, now);
+    const job: Job = { Kind: 'compact', AgentID: agent.ID, TaskID: '', Depth: 0, Brief: r.Name,
+      RuleIDs: [r.ID], AutomationRuns: [run], Compact: { lane, session: stored.id, trigger } };
+    // Leave any interrupted dispatch first so its flight can be reconciled.
+    o.Queue.splice(o.Flight?.run && o.Queue[0]?.RunID === o.Flight.run ? 1 : 0, 0, job);
+  }
+  private async runCompact(o: Office, j: Job, agent: Agent) {
+    const { lane, session, trigger } = j.Compact!;
+    const stored = o.Sessions?.[lane];
+    const rule = o.Automations.find(r => r.ID === j.RuleIDs?.[0]);
+    o.Running = j;
+    this.save(o);
+    try {
+      if (!rule?.Enabled || rule.When !== 'context' || !stored || stored.id !== session ||
+          stored.compacted || contextTrigger(rule, stored.usage, agent.Model) !== trigger ||
+          skipReason(o, rule, { when: 'context', agent: agent.ID })) {
+        this.finishAutomation(o, j, 'Skipped');
+        return;
+      }
+      const cwd = agent.Workspace === 'worktree' ? agent.WorkPath : o.Root;
+      if (!cwd) throw Error('Agent worktree unavailable.');
+      await this.compact(agent, cwd, o.ID + '/' + lane, session, rule.Message, this.controller.signal);
+      if (this.stopped) return;
+      stored.compacted = true;
+      stored.usage = undefined;
+      agent.Context = '';
+      this.finishAutomation(o, j, 'Compacted');
+      event(o, 'Automation', 'You', rule.Name + ' completed for ' + agent.Name + '.', '', [agent.ID]);
+    } catch (err) {
+      if (!this.stopped) this.finishAutomation(o, j, 'Compaction failed · ' + String(err));
+    } finally {
+      if (!this.stopped) {
+        o.Running = null;
+        this.save(o);
+        this.schedule();
+      }
+    }
+  }
+  private clearLane(o: Office, rule: Rule, lane: string, agent: Agent, detail: string, now: number) {
+    const key = o.ID + '/' + lane;
+    releaseSession(key);
+    releaseClaude(key);
+    delete o.Sessions![lane];
+    if (rule.Message) (o.SessionNotes ??= {})[lane] = rule.Message;
+    agent.Context = '';
+    record(rule, { when: rule.When, agent: agent.ID }, 'Cleared', detail, now);
+    event(o, 'Automation', 'You', detail, '', [agent.ID]);
+  }
+
+  private heartbeatReason(o: Office, r: Rule, now: number) {
+    if (o.Running || o.Queue.length) return 'The office has active or queued work.';
+    if (!o.Tasks.some(t => t.Status !== 'Done')) return 'There is no outstanding work.';
+    const activity = Math.max(Date.parse(o.Inbox.at(-1)?.Time ?? '') || 0,
+      ...o.Agents.map(a => a.LastTurnEndedAt ?? 0));
+    return now - activity < r.QuietMinutes! * 60000 ? 'The office is still within its quiet period.' : '';
+  }
   tick(now = Date.now()) {
     if (this.stopped) return;
     for (const o of this.list) {
       let dirty = false;
       for (const r of o.Automations) {
         if (!r.Enabled) continue;
-        if (r.When === 'blocked') {
+        if (r.When === 'context' && r.Next && r.Next <= now) {
+          const due = r.Next;
+          r.Next = nextTime(r, now);
+          for (const lane of Object.keys(o.Sessions ?? {})) this.queueCompact(o, r, lane, 'timer', now, due);
+          dirty = true;
+        } else if (r.When === 'pressure' && r.Next && r.Next <= now) {
+          if (o.Running || o.Flight) continue;
+          for (const [lane, stored] of Object.entries(o.Sessions ?? {})) {
+            const agent = o.Agents.find(a => a.ID === lane.split('/')[0]);
+            if (agent && contextTrigger(r, stored.usage, agent.Model) === 'turn' &&
+                !skipReason(o, r, { when: 'pressure', agent: agent.ID }))
+              this.clearLane(o, r, lane, agent, agent.Name + ' · cleared at ' + stored.usage, now);
+          }
+          r.Next = nextTime(r, now);
+          dirty = true;
+        } else if (r.When === 'blocked') {
           for (const t of o.Tasks) {
             if (
               t.Status !== 'Blocked' ||
@@ -604,7 +699,17 @@ export class Offices {
             );
           if (o.Queue.some((j) => j.RuleIDs?.includes(r.ID)) || o.Running?.RuleIDs?.includes(r.ID))
             record(r, signal, 'Skipped', 'A previous run is still active or queued.', now);
-          else this.applyRule(o, r, signal, now);
+          else {
+            const reason = r.When === 'heartbeat' ? this.heartbeatReason(o, r, now) : '';
+            if (reason) record(r, signal, 'Skipped', reason, now);
+            else {
+              this.applyRule(o, r, signal, now);
+              if (r.CompactOnFire && !skipReason(o, r, signal)) {
+                for (const compact of o.Automations.filter(c => c.Enabled && c.When === 'context'))
+                  for (const lane of Object.keys(o.Sessions ?? {})) this.queueCompact(o, compact, lane, 'turn', now, due);
+              }
+            }
+          }
           dirty = true;
         }
       }
@@ -626,7 +731,28 @@ export class Offices {
       agent: scheduled ? undefined : agentID || task?.Assignee,
       files,
     };
-    let reason = skipReason(o, r, signal);
+    if (r.When === 'context' || r.When === 'pressure') {
+      const sessions = Object.entries(o.Sessions ?? {}).filter(([lane, stored]) => {
+        const id = lane.split('/')[0];
+        return !stored.compacted && (!signal.agent || id === signal.agent) &&
+          !skipReason(o, r, { when: 'context', agent: id });
+      });
+      const outcomes = sessions.map(([lane, stored]) => contextTrigger(r, stored.usage,
+        o.Agents.find(a => a.ID === lane.split('/')[0])?.Model ?? ''));
+      if (r.When === 'pressure') return { message: outcomes.includes('turn') ?
+        'Would clear an eligible session at the next idle check.' : 'No measured session meets the threshold.', next: nextTime(r, Date.now()) };
+      return { message: outcomes.includes('turn') ? 'Would compact after the turn.' :
+        outcomes.includes('timer') ? 'Would compact on the fallback timer.' :
+        'No eligible session currently meets the trigger.', next: nextTime(r, Date.now()) };
+    }
+    if (r.When === 'switch') {
+      const stored = o.Sessions?.[signal.agent + '/work'];
+      const ready = stored?.handoff && stored.task && task && stored.task !== task.ID && stored.started &&
+        Date.now() - stored.started >= r.Minutes * 60000 && !skipReason(o,r,signal);
+      return { message: ready ? 'Would start a fresh worker session for the selected assignment.' :
+        'Requires a different assignment and an old enough worker session with a saved handoff.', next: 0 };
+    }
+    let reason = skipReason(o, r, signal) || (r.When === 'heartbeat' ? this.heartbeatReason(o,r,Date.now()) : '');
     if (r.When === 'done' && task?.Status !== 'Done') reason = 'Select a completed task.';
     if (
       r.When === 'blocked' &&
@@ -643,7 +769,7 @@ export class Offices {
     };
   }
   view() {
-    return this.list.map(({ Sessions, Flight, ...office }) => ({
+    return this.list.map(({ Sessions, SessionNotes, Flight, ...office }) => ({
       ...office,
       Agents: office.Agents.map((agent) => {
         const keys = ['/office', '/work'].map((suffix) => agent.ID + suffix);
@@ -724,6 +850,7 @@ export class Offices {
         Queue: [],
         Running: null,
       };
+      seedOfficeRules(o);
       event(o, 'Office', 'Everyone', 'Office opened.');
       this.list.push(o);
       this.save(o);
@@ -760,7 +887,11 @@ export class Offices {
         const old = o.Automations.find((r) => r.ID === c.ID);
         if (c.ID && !old) throw Error('Rule no longer exists.');
         const r = makeRule(o, c.Rule!, old);
-        if (old) Object.assign(old, r);
+        if (old) {
+          for (const key of ['QuietMinutes', 'CompactOnFire', 'SmallPercent', 'LargePercent'] as const)
+            if (!(key in r)) delete old[key];
+          Object.assign(old, r);
+        }
         else o.Automations.push(r);
         break;
       }
@@ -946,6 +1077,7 @@ export class Offices {
       j.Kind = 'review';
     }
     const a = o.Agents.find((a) => a.ID === j.AgentID)!;
+    if (j.Kind === 'compact') return this.runCompact(o, j, a);
     const flight = o.Flight?.run && o.Flight.run === j.RunID ? o.Flight : undefined;
     const task = o.Tasks.find((t) => t.ID === j.TaskID);
     const triage = o.Questions.find((q) => q.ID === j.TriageID);
@@ -992,6 +1124,7 @@ export class Offices {
     const to = j.Kind === 'review' ? 'You' : leadName;
     let followup: Job | undefined;
     const signal: Signal = { when: 'turn', agent: a.ID, task };
+    const lane = a.ID + (j.Kind === 'work' ? '/work' : '/office');
     const origin = j.RuleIDs ?? [];
     const roleBrief = JSON.stringify({ role: a.Role, description: a.Description, goals: a.Goals });
     try {
@@ -1013,7 +1146,6 @@ export class Offices {
         this.save(o);
       }
       const startingBoard = flight?.board || boardVersion();
-      const lane = a.ID + (j.Kind === 'work' ? '/work' : '/office');
       const key = o.ID + '/' + lane;
       const scope = fingerprint([
         a.Engine, cwd, a.Model, a.Command, a.Args, a.Workspace,
@@ -1026,6 +1158,21 @@ export class Offices {
         releaseSession(key);
         releaseClaude(key);
       }
+      const saved = sessions[lane];
+      if (!flight?.sent && j.Kind === 'work' && saved?.task && saved.task !== j.TaskID &&
+          saved.started && saved.handoff) {
+        const rule = o.Automations.find(r => r.Enabled && r.When === 'switch' &&
+          Date.now() - saved.started! >= r.Minutes * 60000 &&
+          !skipReason(o, r, { when: 'switch', agent: a.ID, task }));
+        if (rule) {
+          event(o, a.Name, leadName, 'Task handoff: ' + saved.handoff, saved.task, [a.ID, o.Lead]);
+          this.clearLane(o, rule, lane, a, a.Name + ' · fresh session for ' + task?.Title, Date.now());
+        }
+      }
+      if (o.SessionNotes?.[lane]) {
+        j.SessionNote = o.SessionNotes[lane];
+        delete o.SessionNotes[lane];
+      }
       const prior = sessions[lane];
       const session: SessionTurn | undefined =
         a.Engine === 'Custom'
@@ -1037,7 +1184,7 @@ export class Offices {
               record: (id, turn) => {
                 if (this.stopped || o.Running !== j) return;
                 const changed = o.Flight!.thread !== id || (turn && o.Flight!.turn !== turn);
-                if (sessions[lane]?.id !== id) sessions[lane] = { scope, id };
+                if (sessions[lane]?.id !== id) sessions[lane] = { scope, id, started: Date.now() };
                 o.Flight!.thread = id;
                 if (turn) o.Flight!.turn = turn;
                 if (changed) this.save(o);
@@ -1175,6 +1322,13 @@ export class Offices {
         o.Flight!.board = startingBoard;
         o.Flight!.sent = true;
         this.save(o);
+        if (j.SessionNote) prompt = 'Office automation instruction: ' + JSON.stringify(j.SessionNote) + ' ' + prompt;
+        if (sessions[lane]) {
+          sessions[lane].started ??= Date.now();
+          if (j.Kind === 'work') delete sessions[lane].handoff;
+          sessions[lane].usage = undefined;
+          sessions[lane].compacted = false;
+        }
         reply = await this.runner(
           a,
           cwd,
@@ -1182,6 +1336,7 @@ export class Offices {
           j.Kind === 'work',
           (usage) => {
             a.Context = usage;
+            if (sessions[lane]) sessions[lane].usage = usage;
           },
           this.controller.signal,
           (message) => {
@@ -1269,6 +1424,10 @@ export class Offices {
       } else if (j.Kind === 'work') {
         const last = o.Inbox.at(-1);
         const report = typeof raw?.Report === 'string' ? raw.Report : reply;
+        if (sessions[lane]) {
+          sessions[lane].task = j.TaskID;
+          sessions[lane].handoff = report;
+        }
         signal.files = Array.isArray(raw?.ChangedFiles)
           ? raw.ChangedFiles.filter((f: unknown) => typeof f === 'string' && f.trim())
           : [];
@@ -1342,6 +1501,8 @@ export class Offices {
       if (followup) followup.RuleIDs = [...new Set([...origin, ...(followup.RuleIDs ?? [])])];
       if (!this.stopped)
         this.fire(o, { ...signal, task: o.Tasks.find((t) => t.ID === j.TaskID) }, followup, origin);
+      for (const rule of o.Automations)
+        if (rule.Enabled && rule.When === 'context') this.queueCompact(o, rule, lane, 'turn', Date.now());
       a.LastTurnEndedAt = Date.now();
       o.Running = null;
       this.save(o);

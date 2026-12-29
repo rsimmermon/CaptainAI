@@ -5,6 +5,7 @@ import { fingerprint } from './sessions';
 import { runningAgents, idleMilliseconds } from './codex-server';
 
 interface Callbacks {
+  compact?: boolean;
   usage: (s: string) => void;
   activity: (s: string) => void;
 }
@@ -46,6 +47,7 @@ function connect(
       })
     | undefined;
   let lastUsage = 0;
+  let compactBoundary = false;
   function close(err = Error('Claude session closed.')) {
     if (closed) return;
     closed = true;
@@ -89,6 +91,8 @@ function connect(
       sessionId = ev.session_id;
       active.session.record(sessionId);
     }
+    if (ev.type === 'system' && ev.subtype === 'compact_boundary' && ev.session_id === sessionId)
+      compactBoundary = true;
     if (ev.type === 'assistant') {
       const u = ev.message?.usage;
       if (u) {
@@ -106,13 +110,13 @@ function connect(
         }
     }
     if (ev.type === 'result') {
-      if (ev.is_error || !ev.result?.trim()) {
+      if (ev.is_error || (active.compact ? !compactBoundary : !ev.result?.trim())) {
         if (
           active.session.id &&
           /no conversation found|session (?:was )?not found/i.test(ev.result ?? '')
         )
           active.session.unavailable();
-        close(Error(ev.result || 'Claude returned no final response.'));
+        close(Error(active.compact ? 'Claude did not confirm compaction.' : ev.result || 'Claude returned no final response.'));
         return;
       }
       if (!sessionId || (ev.session_id && ev.session_id !== sessionId)) {
@@ -130,7 +134,7 @@ function connect(
         timer = setTimeout(shutdown, idleMilliseconds());
         timer.unref();
       }
-      active.resolve(ev.result);
+      active.resolve(ev.result || '');
       active = undefined;
     }
   });
@@ -142,6 +146,7 @@ function connect(
       clearTimeout(timer);
       timer = setTimeout(() => close(Error('Claude turn timed out.')), 30 * 60_000);
       return new Promise<string>((resolve, reject) => {
+        compactBoundary = false;
         active = { ...callbacks, resolve, reject, session, worker };
         if (sessionId) session.record(sessionId);
         child.stdin.write(input);

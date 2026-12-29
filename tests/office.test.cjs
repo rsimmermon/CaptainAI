@@ -124,6 +124,19 @@ test('an unavailable last opened office shows the chooser', () => {
   ctx.chooseOffice('available');
   assert.equal(storage.get('captain-office'), 'available');
   assert.equal(elements.get('#crumb').textContent, 'Existing office');
+  let opened = 0, focused = 0;
+  ctx.window = { open(url) {
+    assert.equal(url, '/?view=manage&office=available');
+    opened++;
+    return { closed: false, focus: () => focused++ };
+  }};
+  vm.runInNewContext("page='Conversations'; openOfficeMenu(); openOfficeMenu();", ctx);
+  assert.equal(opened, 1);
+  assert.equal(focused, 2);
+  storage.set('captain-office', 'other-window-selection');
+  ctx.update([available]);
+  assert.equal(vm.runInNewContext('page', ctx), 'Conversations');
+  assert.equal(vm.runInNewContext('office.ID', ctx), 'available');
 });
 
 test('new office setup guides the folder, orchestrator, and name before creation', async () => {
@@ -774,7 +787,14 @@ test('Agents navigation and disclosure act independently of the saved rail width
     },
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
-  vm.runInNewContext("office={ID:'o'}; paintNavigation=()=>{}; update=()=>{};", ctx);
+  const nav = {};
+  const query = ctx.document.querySelector;
+  ctx.document.querySelector = selector => selector === '#nav' ? nav : query(selector);
+  ctx.document.body.classList = { toggle() {} };
+  vm.runInNewContext("office={ID:'o'}; paintNavigation()", ctx);
+  assert.deepEqual(Array.from(nav.innerHTML.matchAll(/data-page="([^"]+)"/g), match => match[1]),
+    ['Home', 'Tasks', 'Conversations', 'Automations', 'Agents']);
+  vm.runInNewContext("paintNavigation=()=>{}; update=()=>{};", ctx);
   ctx.bindNavDivider();
   divider.onpointerdown({
     isPrimary: true,
@@ -1213,11 +1233,11 @@ test('schedules catch up once after restart; preview and skipped conditions run 
   const file = path.join(dir, 'offices.json');
   h.stop();
   const state = JSON.parse(fs.readFileSync(file));
-  state[0].Automations[0].Next = Date.now() - 2 * 3600000;
+  state[0].Automations.find(r => r.Name === 'Morning check').Next = Date.now() - 2 * 3600000;
   fs.writeFileSync(file, JSON.stringify(state));
   h = makeOffices(dir, dir, runner);
   o = h.list[0];
-  const r = o.Automations[0];
+  const r = o.Automations.find(r => r.Name === 'Morning check');
   assert.equal(r.History.filter((x) => x.Outcome === 'Missed schedule').length, 1);
   assert.equal(o.Inbox.filter((m) => m.From === 'Automation').length, 1);
   h.tick();
@@ -1269,7 +1289,7 @@ test('report instructions attach to the scheduled worker review and task complet
   assert.equal(o.Tasks[0].Status, 'Done');
   assert.equal(o.Tasks[0].AutomationNotice, 'Completion notice');
   assert.deepEqual(
-    o.Automations.map((r) => r.History.map((x) => x.Outcome)),
+    o.Automations.filter(r => r.Enabled && r.When !== 'context').map((r) => r.History.map((x) => x.Outcome)),
     [['Posted'], ['Reviewed'], ['Posted']],
   );
 });
@@ -1299,14 +1319,14 @@ test('blocked reminders fire once per blocked period and turn rules avoid self-t
   edit({ Action: 'task', Task: { Title: 'Waiting', Status: 'Blocked' } });
   const t0 = o.Tasks[0].BlockedSince;
   h.tick(t0 + 119999);
-  assert.equal(o.Automations[1].History.length, 0);
+  assert.equal(o.Automations.find(r => r.When === 'blocked').History.length, 0);
   h.tick(t0 + 120000);
   h.tick(t0 + 130000);
-  assert.equal(o.Automations[1].History.length, 1);
+  assert.equal(o.Automations.find(r => r.When === 'blocked').History.length, 1);
   for (let i = 0; i < 20 && (o.Queue.length || o.Running); i++)
     await new Promise((r) => setImmediate(r));
   assert.equal(calls, 2);
-  assert.equal(o.Automations[0].History[0].Outcome, 'Reviewed');
+  assert.equal(o.Automations.find(r => r.When === 'turn').History[0].Outcome, 'Reviewed');
 });
 
 test('paired phone can preview, save, pause and delete a rule in one office', async (t) => {
@@ -1351,11 +1371,11 @@ test('paired phone can preview, save, pause and delete a rule in one office', as
     [o] = await res.json();
   }
   await edit({ Action: 'saveRule', Rule });
-  const id = o.Automations[0].ID;
+  const id = o.Automations.find(r => r.When === 'weekly').ID;
   await edit({ Action: 'saveRule', ID: id, Rule: { ...Rule, Enabled: false } });
-  assert.equal(o.Automations[0].Next, 0);
+  assert.equal(o.Automations.find(r => r.ID === id).Next, 0);
   await edit({ Action: 'deleteRule', ID: id });
-  assert.deepEqual(o.Automations, []);
+  assert.deepEqual(o.Automations.map(r => r.When), ['context','heartbeat','pressure','switch']);
   assert.match(await (await fetch(url.origin + '/automations.js')).text(), /function ruleEditor/);
 });
 
@@ -1493,4 +1513,178 @@ test('restart applies a recorded result once, resumes unsent work, and asks abou
       if(state==='uncertain') assert.equal(o.Tasks[0].Status,'Needs-Input');
     }
   }
+});
+
+test('context maintenance migrates each office once and respects deletion after restart', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-compact-migrate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let host = makeOffices(dir, dir);
+  const other = path.join(dir, 'other');
+  fs.mkdirSync(other);
+  host.change({ Action: 'office', Name: 'Other', Root: other, Lead: { Name: 'Lead', Engine: 'Codex' } });
+  host.stop();
+  const file = path.join(dir, 'offices.json');
+  const offices = JSON.parse(fs.readFileSync(file));
+  const existingIds = offices[1].Automations.map(r => r.ID);
+  delete offices[0].OfficeRulesSeeded;
+  delete offices[0].ContextRuleSeeded;
+  offices[0].Automations = [];
+  fs.writeFileSync(file, JSON.stringify(offices));
+  host = makeOffices(dir, dir);
+  const office = host.list[0];
+  const [rule] = office.Automations;
+  assert.equal(rule.Enabled, true);
+  assert.deepEqual([rule.SmallPercent, rule.LargePercent, rule.Minutes], [50, 30, 40]);
+  assert.notEqual(rule.ID, existingIds[0]);
+  assert.deepEqual(office.Automations.map(r => r.Enabled), [true,false,false,false]);
+  host.change({ Action: 'deleteRule', OfficeID: office.ID, Revision: office.Revision, ID: rule.ID });
+  host.stop();
+  host = makeOffices(dir, dir);
+  assert.deepEqual(host.list[0].Automations.map(r => r.When), ['heartbeat','pressure','switch']);
+  assert.deepEqual(host.list[1].Automations.map(r => r.ID), existingIds);
+  host.stop();
+});
+
+test('context maintenance compacts the measured session between turns and deduplicates timer runs', async (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-compact-'));
+  let reading = '299,999 / 1,000,000 tokens';
+  const compactions = [];
+  const host = new Offices(dir, dir, async (agent, cwd, prompt, worker, usage, signal, activity, files, session) => {
+    session.record('thread-one');
+    if (reading) usage(reading);
+    return '{"Reply":"Ready"}';
+  }, async (agent, cwd, key, id) => compactions.push([key, id]));
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  host.change({ Action: 'office', Name: 'Test', Root: dir, Lead: { Name: 'Lead', Engine: 'Codex' } });
+  const [office] = host.list;
+  const [rule] = office.Automations;
+  async function drain() {
+    for (let i = 0; i < 100 && (office.Queue.length || office.Running); i++)
+      await new Promise(resolve => setImmediate(resolve));
+    assert.equal(office.Queue.length, 0);
+    assert.equal(office.Running, null);
+  }
+  async function turn() {
+    host.change({ Action: 'message', OfficeID: office.ID, Text: 'Status?' });
+    await drain();
+  }
+  await turn();
+  assert.deepEqual(compactions, []);
+  reading = '300,000 / 1,000,000 tokens';
+  await turn();
+  assert.deepEqual(compactions, [[office.ID + '/' + office.Lead + '/office', 'thread-one']]);
+  assert.equal(rule.History[0].Outcome, 'Compacted');
+  host.tick(rule.Next);
+  await drain();
+  assert.equal(compactions.length, 1);
+  reading = '';
+  await turn();
+  host.tick(rule.Next);
+  host.tick(rule.Next);
+  await drain();
+  assert.equal(compactions.length, 2);
+  assert.equal(rule.History.length, 2);
+});
+
+test('pressure reset waits for an idle measured session and carries the next instruction across restart', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-reset-'));
+  const calls = [];
+  const runner = async (agent,cwd,prompt,worker,usage,signal,activity,files,session) => {
+    calls.push({ prompt, previous: session.id });
+    session.record('thread-' + calls.length);
+    usage('800,000 / 1,000,000 tokens');
+    return '{"Reply":"Ready"}';
+  };
+  let host = makeOffices(dir, dir, runner);
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive:true, force:true }); });
+  let office = host.list[0];
+  const edit = values => host.change({ OfficeID:office.ID, Revision:office.Revision, ...values });
+  const compact = office.Automations.find(r => r.When === 'context');
+  edit({Action:'saveRule',ID:compact.ID,Rule:{...compact,Enabled:false}});
+  const reset = office.Automations.find(r => r.When === 'pressure');
+  edit({Action:'saveRule',ID:reset.ID,Rule:{...reset,Enabled:true,Message:'Read the release checklist.'}});
+  async function send() {
+    edit({Action:'message',Text:'Report status'});
+    for(let n=0;n<80 && (office.Running || office.Queue.length);n++) await new Promise(r=>setImmediate(r));
+  }
+  await send();
+  const lane=office.Lead+'/office';
+  const due=reset.Next;
+  office.Sessions[lane].usage=undefined;
+  host.tick(due);
+  assert.ok(office.Sessions[lane]);
+  office.Sessions[lane].usage='800,000 / 1,000,000 tokens';
+  host.tick(reset.Next);
+  assert.equal(office.Sessions[lane], undefined);
+  assert.equal(reset.History[0].Outcome,'Cleared');
+  host.stop();
+  host=makeOffices(dir,dir,runner);
+  office=host.list[0];
+  await send();
+  assert.equal(calls[1].previous,undefined);
+  assert.match(calls[1].prompt,/Read the release checklist/);
+  assert.equal(office.SessionNotes[lane],undefined);
+});
+
+test('heartbeat requests one review after the office quiet period with outstanding work', async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'captain-heartbeat-'));
+  let calls=0;
+  const host=makeOffices(dir,dir,async()=>{calls++; return '{"Reply":"Reviewed"}';});
+  t.after(()=>{host.stop();fs.rmSync(dir,{recursive:true,force:true});});
+  const o=host.list[0];
+  const rule=o.Automations.find(r=>r.When==='heartbeat');
+  const edit=v=>host.change({OfficeID:o.ID,Revision:o.Revision,...v});
+  edit({Action:'saveRule',ID:rule.ID,Rule:{...rule,Enabled:true}});
+  host.tick(rule.Next);
+  assert.match(rule.History[0].Detail,/outstanding/);
+  edit({Action:'task',Task:{Title:'QA',Status:'To-Do'}});
+  for(let i=0;i<80 && (o.Running || o.Queue.length);i++) await new Promise(r=>setImmediate(r));
+  const before=calls;
+  host.tick(rule.Next);
+  assert.match(rule.History[0].Detail,/quiet/);
+  host.tick(rule.Next+600000);
+  assert.equal(o.Queue.length,1);
+  for(let i=0;i<80 && (o.Running || o.Queue.length);i++) await new Promise(r=>setImmediate(r));
+  assert.equal(calls,before+1);
+  assert.equal(rule.History[0].Outcome,'Reviewed');
+});
+
+test('worker task switch uses the saved report and opens a fresh session only after the age gate', async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'captain-switch-'));
+  let o, assignments=0;
+  const sessions=[];
+  const runner=async (agent,cwd,prompt,worker,usage,signal,activity,files,session)=>{
+    if(worker) {
+      sessions.push(session.id);
+      session.record(session.id || 'worker-'+sessions.length);
+      return JSON.stringify({Report:'Verified task '+assignments+' with its acceptance checks.'});
+    }
+    session.record('lead-session');
+    const snapshot=JSON.parse(prompt.slice(prompt.indexOf('\n{')+1));
+    if(snapshot.trigger.MessageID) {
+      assignments++;
+      return JSON.stringify({Task:{Title:'Task '+assignments, Brief:'Run checks',Assignee:o.Agents[1].ID},Dispatch:true});
+    }
+    return '{"Reply":"Report reviewed."}';
+  };
+  const host=makeOffices(dir,dir,runner);
+  t.after(()=>{host.stop();fs.rmSync(dir,{recursive:true,force:true});});
+  o=host.list[0];
+  const edit=v=>host.change({OfficeID:o.ID,Revision:o.Revision,...v});
+  edit({Action:'agent',Agent:{Name:'Worker',Engine:'Codex'}});
+  const rule=o.Automations.find(r=>r.When==='switch');
+  edit({Action:'saveRule',ID:rule.ID,Rule:{...rule,Enabled:true}});
+  async function assign() {
+    edit({Action:'message',Text:'Assign new work'});
+    for(let i=0;i<100 && (o.Queue.length || o.Running);i++) await new Promise(r=>setImmediate(r));
+  }
+  await assign();
+  await assign();
+  assert.deepEqual(sessions,[undefined,'worker-1']);
+  o.Sessions[o.Agents[1].ID+'/work'].started=Date.now()-61*60000;
+  await assign();
+  assert.deepEqual(sessions,[undefined,'worker-1',undefined]);
+  assert.equal(rule.History[0].Outcome,'Cleared');
+  assert.ok(o.Inbox.some(m=>m.Text.includes('Task handoff: Verified task 2')));
 });

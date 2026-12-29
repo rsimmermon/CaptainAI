@@ -370,40 +370,60 @@
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 15px;
-  padding: 16px;
+  gap: 8px;
+  padding: 12px;
   scrollbar-gutter: stable;
 }
 .session-message {
-  min-width: 0;
-  max-width: 100%;
   flex: none;
-}
-.outgoing {
-  align-self: flex-end;
-}
-.outgoing .session-byline,
-.outgoing .message-actions {
-  justify-content: flex-end;
-}
-.outgoing .chat-bubble {
+  min-width: 0;
+  width: fit-content;
+  max-width: calc(100% - clamp(18px, 6%, 72px));
   padding: 8px 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 10px 10px 10px 3px;
+  align-self: flex-start;
+}
+.session-message.outgoing {
+  align-self: flex-end;
   border-radius: 10px 10px 3px 10px;
   background: var(--accent-soft);
 }
+.turn-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  margin: 0 0 4px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.turn-heading strong { font-size: 12px; color: var(--ink); }
+.turn-heading time { margin-inline-start: 4px; }
+.outgoing .turn-heading { justify-content: flex-end; }
+.turn-body { font-size: var(--size-ui); line-height: 1.5; }
+.turn-body[data-expanded="false"] { max-height: 4.5em; overflow: clip; }
+.turn-body > .chat-bubble { display: flow-root; }
+.turn-toggle {
+  display: block;
+  margin-top: 5px;
+  color: var(--accent);
+  padding: 3px 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+.turn-toggle[hidden] { display: none; }
+.turn-toggle:hover { text-decoration: underline; }
+.message-actions:empty { display: none; }
 .chat-bubble {
   color: var(--ink);
   font-size: var(--size-ui);
   line-height: 1.5;
   overflow-wrap: anywhere;
   min-width: 0;
-}
-.chat-bubble.is-source {
-  white-space: pre-wrap;
-  font: 12px/1.6 var(--font-mono);
-}
-.session-byline {
-  margin-bottom: 4px;
 }
 .message-actions {
   margin-top: 4px;
@@ -611,8 +631,7 @@ body.home-open {
   overflow: auto;
 }
 .home-chat .session-message {
-  padding: 10px 0;
-  margin-top: auto;
+  margin-block: auto 6px;
 }
 .home-chat .session-compose {
   display: flex;
@@ -1044,16 +1063,6 @@ body.home-open {
 }
 .roster-lead .roster-context {
   width: min(340px, 100%);
-}
-.roster-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-}
-.roster-actions .outline {
-  margin-left: auto;
-  padding: 4px 9px;
 }
 .roster-stats {
   display: flex;

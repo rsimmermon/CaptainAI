@@ -17,6 +17,8 @@ if (process.platform === 'linux') {
 }
 
 let win: BrowserWindow | null = null;
+const workspaces = new Set<BrowserWindow>();
+const appWindows = new Set<BrowserWindow>();
 let host: Awaited<ReturnType<typeof startHost>>;
 let quitApproved = false;
 let confirmingQuit = false;
@@ -91,22 +93,7 @@ async function openWindow() {
       preload: join(__dirname, 'preload.js'),
     },
   });
-  win = mainWindow;
-  let maximized = state.maximized;
-  mainWindow.on('maximize', () => { maximized = true; });
-  mainWindow.on('unmaximize', () => { maximized = false; });
-  mainWindow.on('close', (event) => {
-    if (!quitApproved) {
-      event.preventDefault();
-      void confirmQuit();
-      return;
-    }
-    try {
-      const bounds = mainWindow.getNormalBounds();
-      writeFileSync(stateFile + '.tmp', JSON.stringify({bounds, maximized}), {mode: 0o600});
-      renameSync(stateFile + '.tmp', stateFile);
-    } catch (error) { console.warn('Could not save main window position.', error); }
-  });
+  registerWindow(mainWindow, false, state.maximized);
   if (state.restore) {
     // On scaled Windows displays the native frame can round up during creation.
     // Compensate using the actual outer size so it doesn't grow on every launch.
@@ -120,20 +107,42 @@ async function openWindow() {
       height += target.height - measured.height;
     }
   }
-  if (maximized) mainWindow.maximize();
+  if (state.maximized) mainWindow.maximize();
   mainWindow.show();
-  if (process.platform === 'win32') {
-    win.setAppDetails({
-      appId: windowsAppId,
-      appIconPath: installed ? join(dirname(updater), 'CaptainAI.exe') : windowIcon,
-      appIconIndex: 0,
-      relaunchDisplayName: 'CaptainAI',
-      relaunchCommand: installed ? `"${updater}" --processStart CaptainAI.exe` : app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${app.getAppPath()}"`,
+  await mainWindow.loadURL(host.url);
+}
+
+function registerWindow(mainWindow: BrowserWindow, manager: boolean, initiallyMaximized = false) {
+  appWindows.add(mainWindow);
+  if (!manager) {
+    workspaces.add(mainWindow);
+    win = mainWindow;
+    mainWindow.on('focus', () => { win = mainWindow; });
+    const stateFile = join(app.getPath('userData'), 'main-window.json');
+    let maximized = initiallyMaximized;
+    mainWindow.on('maximize', () => { maximized = true; });
+    mainWindow.on('unmaximize', () => { maximized = false; });
+    mainWindow.on('close', (event) => {
+      if (!quitApproved && workspaces.size === 1) {
+        event.preventDefault();
+        void confirmQuit();
+        return;
+      }
+      try {
+        const bounds = mainWindow.getNormalBounds();
+        writeFileSync(stateFile + '.tmp', JSON.stringify({bounds, maximized}), {mode: 0o600});
+        renameSync(stateFile + '.tmp', stateFile);
+      } catch (error) { console.warn('Could not save main window position.', error); }
     });
   }
+  if (process.platform === 'win32') mainWindow.setAppDetails({
+    appId: windowsAppId, appIconPath: installed ? join(dirname(updater), 'CaptainAI.exe') : windowIcon,
+    appIconIndex: 0, relaunchDisplayName: 'CaptainAI',
+    relaunchCommand: installed ? `"${updater}" --processStart CaptainAI.exe` : app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${app.getAppPath()}"`,
+  });
   // Keep the macOS Command shortcuts and accept a PC keyboard's Control keys.
   if (process.platform === 'darwin') {
-    const contents = win.webContents;
+    const contents = mainWindow.webContents;
     contents.on('before-input-event', (event, key) => {
       if (
         key.type !== 'keyDown' ||
@@ -151,17 +160,43 @@ async function openWindow() {
       else contents.paste();
     });
   }
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url).catch(() => {});
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    const target = new URL(url);
+    const sameHost = target.origin === new URL(host.url).origin;
+    const id = target.searchParams.get('office');
+    const childManager = target.searchParams.get('view') === 'manage';
+    if (sameHost && target.pathname === '/' && id !== null &&
+        (id === '' || /^[a-f0-9-]{36}$/i.test(id)) &&
+        (manager ? !childManager && !!id : childManager)) {
+      return {
+        action: 'allow', outlivesOpener: !childManager,
+        overrideBrowserWindowOptions: {
+          ...(childManager ? { parent: mainWindow, modal: true, width: 740, height: 720 } : mainWindowState(join(app.getPath('userData'), 'main-window.json')).options),
+          icon: windowIcon, autoHideMenuBar: childManager,
+          webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true, preload: join(__dirname, 'preload.js') },
+        },
+      };
+    }
+    if (!sameHost && /^https?:$/.test(target.protocol)) void shell.openExternal(url).catch(() => {});
     return { action: 'deny' };
   });
-  win.webContents.on('will-navigate', (event, url) => {
+  mainWindow.webContents.on('did-create-window', (child, details) => {
+    registerWindow(child, new URL(details.url).searchParams.get('view') === 'manage');
+    child.focus();
+  });
+  mainWindow.webContents.on('will-navigate', (event, url) => {
     if (new URL(url).origin !== new URL(host.url).origin) event.preventDefault();
   });
-  win.on('closed', () => {
-    win = null;
+  mainWindow.on('closed', () => {
+    workspaces.delete(mainWindow);
+    appWindows.delete(mainWindow);
+    if (win === mainWindow) win = [...workspaces].at(-1) ?? null;
   });
-  await win.loadURL(host.url);
+}
+function trustedWindow(event: Electron.IpcMainInvokeEvent) {
+  const owner = BrowserWindow.fromWebContents(event.sender);
+  return owner && appWindows.has(owner) && event.senderFrame === event.sender.mainFrame &&
+    new URL(event.senderFrame.url).origin === new URL(host.url).origin ? owner : null;
 }
 function handleInstallerEvent() {
   if (!installed) return false;
@@ -192,26 +227,16 @@ else {
       const options = config(app.getPath('userData'), process.cwd());
       host = await startHost(options);
       ipcMain.handle('office:choose-repository', async (event) => {
-        if (
-          !win ||
-          event.sender !== win.webContents ||
-          event.senderFrame !== win.webContents.mainFrame ||
-          new URL(event.senderFrame.url).origin !== new URL(host.url).origin
-        ) return null;
-        const picked = await dialog.showOpenDialog(win, {
+        const owner = trustedWindow(event);
+        if (!owner) return null;
+        const picked = await dialog.showOpenDialog(owner, {
           title: 'Choose a repository folder',
           properties: ['openDirectory'],
         });
         return picked.canceled ? null : picked.filePaths[0];
       });
       ipcMain.handle('composer:clipboard-image', async (event) => {
-        if (
-          !win ||
-          event.sender !== win.webContents ||
-          event.senderFrame !== win.webContents.mainFrame ||
-          new URL(event.senderFrame.url).origin !== new URL(host.url).origin
-        )
-          return null;
+        if (!trustedWindow(event)) return null;
         for (const item of await clipboard.read()) {
           const type = item.types.find((type) => /^image\/(png|jpeg|webp|gif)$/i.test(type));
           if (!type) continue;

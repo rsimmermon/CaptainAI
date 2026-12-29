@@ -647,11 +647,61 @@ dialog textarea {
   border-radius: 12px;
   overflow-wrap: anywhere;
 }
-.automation-card > div {
+.automation-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
+}
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.automation-card .card-actions {
+  margin-top: 10px;
+}
+.card-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #edf2ed;
+  color: #315449;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+.card-actions svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.card-actions [data-delete],
+.card-actions [data-rule-delete] {
+  background: transparent;
+  color: #904b43;
+}
+.card-actions [data-session] {
+  margin-inline-start: auto;
+  background: var(--ink);
+  color: white;
+}
+@media (hover: hover) {
+  .card-actions button:hover { background: #dce7dc; }
+  .card-actions :is([data-delete], [data-rule-delete]):hover { background: #f7e8e5; }
+  .card-actions [data-session]:hover { background: #2e5b4f; }
+}
+@media (pointer: coarse) {
+  .card-actions button { min-height: 44px; }
 }
 .automation-card h2 {
   margin: 0;
@@ -699,3 +749,32 @@ dialog textarea {
 #fields .setup-back { margin: 14px 0 4px; }
 #fields h3 { margin: 22px 0 8px; }
 .floor-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+dialog:has(.rule-editor) { width: min(520px, 94vw); }
+.rule-editor [hidden] { display: none !important; }
+.rule-identity, .rule-pair { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: center; }
+.rule-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.rule-settings { padding: 10px 14px; border-radius: 9px; background: #f0f5ee; }
+.rule-settings p, .rule-settings small { font-size: 13px; color: #415d51; }
+.rule-settings p { margin: 4px 0 8px; }
+.rule-editor fieldset { min-width: 0; }
+#rule-week .rule-check {
+  position: relative;
+  justify-content: center;
+  min-width: 36px;
+  padding: 4px 7px;
+  margin: 2px 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+}
+#rule-week .rule-check:has(:checked) { background: var(--ink); color: white; }
+#rule-week .rule-check:has(:focus-visible) { outline: 2px solid #7aab51; outline-offset: 2px; }
+#rule-week .rule-check input { position: absolute; opacity: 0; }
+
+.rule-conditions { border-block: 1px solid var(--line); padding: 8px 0; }
+
+body.office-manager-window { display: block; }
+.office-manager-window > aside, .office-manager-window > #nav-divider, .office-manager-window main > header { display: none; }
+.office-manager-window .office-setup { margin-inline: auto; }
+.office-current { color: #34554a; background: #e8f1e6; padding: 3px 7px; border-radius: 6px; font-size: 12px; }

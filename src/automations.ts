@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { Office, Task } from './office';
 
 export const triggers = [
+  'context',
+  'pressure',
+  'switch',
+  'heartbeat',
   'interval',
   'weekly',
   'prompt',
@@ -26,7 +30,11 @@ export interface Rule {
   NoQuestion: boolean;
   NoOpenTitle: string;
   ChangedFiles: boolean;
-  Action: 'review' | 'notify';
+  QuietMinutes?: number;
+  CompactOnFire?: boolean;
+  SmallPercent?: number;
+  LargePercent?: number;
+  Action: 'review' | 'notify' | 'compact' | 'clear';
   Message: string;
   Preferred: string;
   Next: number;
@@ -54,7 +62,7 @@ export interface Signal {
 const minute = 60000;
 const day = 1440 * minute;
 export function nextTime(r: Rule, after: number): number {
-  if (r.When === 'interval') return after + r.Minutes * minute;
+  if (['interval', 'context', 'pressure', 'heartbeat'].includes(r.When)) return after + r.Minutes * minute;
   if (r.When !== 'weekly') return 0;
   const fmt = new Intl.DateTimeFormat('en-GB', {
     timeZone: r.Zone,
@@ -101,17 +109,34 @@ export function makeRule(o: Office, input: Partial<Rule>, old?: Rule, now = Date
     NoQuestion: input.NoQuestion === true,
     NoOpenTitle: str(input.NoOpenTitle),
     ChangedFiles: input.ChangedFiles === true,
-    Action: input.Action === 'notify' ? 'notify' : 'review',
+    Action: input.Action ?? 'review',
+    ...(['context', 'pressure'].includes(input.When!) && {
+      SmallPercent: Number(input.SmallPercent ?? (input.When === 'pressure' ? 90 : 50)),
+      LargePercent: Number(input.LargePercent ?? (input.When === 'pressure' ? 80 : 30)),
+    }),
+    ...(input.When === 'heartbeat' && { QuietMinutes: Number(input.QuietMinutes ?? 5) }),
+    ...(['weekly', 'interval'].includes(input.When!) && { CompactOnFire: input.CompactOnFire === true }),
     Preferred: str(input.Preferred),
     Next: 0,
     Seen: {},
     History: old?.History ?? [],
   };
-  if (!['notify', 'review'].includes(input.Action ?? 'review'))
+  if (!['notify', 'review', 'compact', 'clear'].includes(input.Action ?? 'review'))
     throw Error('Choose a valid action.');
-  if (!r.Name || !r.Message) throw Error('Enter a rule name and action message.');
+  if ((r.When === 'context') !== (r.Action === 'compact'))
+    throw Error('Context maintenance requires the compact action and context trigger.');
+  if (['pressure', 'switch'].includes(r.When) !== (r.Action === 'clear'))
+    throw Error('Choose the clear session action for a session reset.');
+  if (r.When === 'heartbeat' && (r.Action !== 'review' || !Number.isInteger(r.QuietMinutes) || r.QuietMinutes! < 1 || r.QuietMinutes! > 525600))
+    throw Error('Heartbeat requires an orchestrator review and a positive quiet period in minutes.');
+  if (['context','pressure'].includes(r.When)) {
+    if ([r.SmallPercent!, r.LargePercent!].some(p => !Number.isInteger(p) || p < (r.When === 'pressure' ? 1 : 0) || p > 100))
+      throw Error(r.When === 'pressure' ? 'Enter context percentages from 1 to 100.' : 'Enter context percentages from 0 to 100.');
+    if (r.Preferred || r.Status || r.ChangedFiles) throw Error('Context maintenance targets agent sessions.');
+  }
+  if (!r.Name || (!r.Message && r.Action !== 'clear')) throw Error('Enter a rule name and action message.');
   if (
-    ['interval', 'blocked'].includes(r.When) &&
+    ['interval', 'blocked', 'context', 'pressure', 'heartbeat', 'switch'].includes(r.When) &&
     (!Number.isInteger(r.Minutes) || r.Minutes < 1 || r.Minutes > 525600)
   )
     throw Error('Choose a duration between 1 and 525600 minutes.');
@@ -128,7 +153,7 @@ export function makeRule(o: Office, input: Partial<Rule>, old?: Rule, now = Date
       throw Error('Enter a valid time zone, such as America/Chicago.');
     }
   }
-  if ((r.Agent || r.Status) && ['interval', 'weekly'].includes(r.When))
+  if ((r.Agent || r.Status) && ['interval', 'weekly', 'heartbeat'].includes(r.When))
     throw Error('Scheduled rules have no triggering agent or task.');
   for (const id of [r.Agent, r.Preferred])
     if (id && !o.Agents.some((a) => a.ID === id)) throw Error('Choose a current office agent.');
@@ -183,4 +208,32 @@ export function record(r: Rule, s: Signal, outcome: string, detail: string, now:
   r.History.unshift(entry);
   r.History.length = Math.min(r.History.length, 100);
   return entry.ID;
+}
+
+export function seedOfficeRules(o: Office) {
+  if (o.ContextRuleSeeded && o.OfficeRulesSeeded) return false;
+  if (!o.ContextRuleSeeded) o.Automations.push(makeRule(o, {
+    Name: 'Compact agent context', When: 'context', Action: 'compact', Enabled: true,
+    Minutes: 40, Message: 'Preserve decisions, unfinished work, and the next step.',
+  }));
+  if (!o.OfficeRulesSeeded) {
+    o.Automations.push(
+      makeRule(o, { Name: 'Office heartbeat', When: 'heartbeat', Minutes: 2, QuietMinutes: 5,
+        Action: 'review', Message: 'Review outstanding work and blockers. Assign a next step where the board needs one.' }),
+      makeRule(o, { Name: 'Clear a full session', When: 'pressure', Minutes: 120, Action: 'clear' }),
+      makeRule(o, { Name: 'Clear on task switch', When: 'switch', Minutes: 60, Action: 'clear' }),
+    );
+  }
+  o.OfficeRulesSeeded = true;
+  o.ContextRuleSeeded = true;
+  return true;
+}
+
+export function contextTrigger(rule: Rule, usage: string | undefined, model: string) {
+  const match = usage?.replaceAll(',', '').match(/^(\d+)(?: \/ (\d+))? tokens$/);
+  if (!match) return 'timer';
+  const window = Number(match[2]) || (/1m/i.test(model) ? 1_000_000 : 200_000);
+  const percent = window >= 500_000 ? rule.LargePercent ?? 30 : rule.SmallPercent ?? 50;
+  if (!percent) return 'timer';
+  return Number(match[1]) >= Math.round(window * percent / 100) ? 'turn' : 'below';
 }
