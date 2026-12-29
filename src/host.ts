@@ -21,7 +21,7 @@ const files: Record<string, string> = {
   'markdown.js': 'text/javascript',
   'katex.min.js': 'text/javascript',
   'chat.css': 'text/css',
-  'mark.svg': 'image/svg+xml',
+  'favicon-32.png': 'image/png',
   'manifest.webmanifest': 'application/manifest+json',
 };
 const secret = () => randomBytes(32).toString('hex');

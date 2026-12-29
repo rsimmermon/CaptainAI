@@ -1,4 +1,4 @@
-# CaptainAI
+# <img src="web/icon-192.png" width="56" height="56" align="absmiddle" alt=""> CaptainAI
 
 CaptainAI is an Electron desktop app for managing a repo and its AI agents as an office. The Node.js host owns the work queue, task board and conversation history. A paired phone uses the same office through a responsive web app. Keep the host running while using the phone.
 
@@ -13,7 +13,7 @@ npm start
 
 Development starts with the current directory as the first office. A packaged desktop app asks for its first repo folder. Use the office selector to create or reopen another office. Each office starts with one editable orchestrator. Configure its CLI under **Agents → Edit agent** before sending work.
 
-`npm run package` produces the native desktop distribution in `release/<platform>-<architecture>/`. Run it on each target operating system and architecture. Distribute the whole Windows or Linux folder, or the macOS application bundle. The macOS build uses local ad-hoc signing. Store installers, distribution certificates and notarization are outside this build.
+`npm run package` produces the native desktop distribution in `release/<platform>-<architecture>/`. Run it on each target operating system and architecture. Distribute the whole Windows or Linux folder, or the macOS application bundle. The macOS build uses local ad-hoc signing. Store installers, distribution certificates and notarization are outside this build. On Linux, run `./install-launcher.sh` from the extracted release folder to add CaptainAI to your application menu. Run it again if you move the folder.
 
 ## Work in an office
 

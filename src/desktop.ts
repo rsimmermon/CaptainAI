@@ -3,6 +3,15 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { config, startHost } from './host';
 
+const windowsAppId = app.isPackaged ? 'app.captainai.desktop' : `app.captainai.dev.${process.pid}`;
+const pngIcon = join(__dirname, '..', 'web', 'icon-512.png');
+const windowIcon = process.platform === 'win32' ? join(__dirname, '..', 'assets', 'icon.ico') : pngIcon;
+if (process.platform === 'win32') app.setAppUserModelId(windowsAppId);
+if (process.platform === 'linux') {
+  app.setDesktopName('captainai.desktop');
+  app.commandLine.appendSwitch('class', 'CaptainAI');
+}
+
 let win: BrowserWindow | null = null;
 let host: Awaited<ReturnType<typeof startHost>>;
 async function openWindow() {
@@ -13,6 +22,7 @@ async function openWindow() {
   }
   win = new BrowserWindow({
     title: 'CaptainAI',
+    icon: windowIcon,
     width: 1320,
     height: 900,
     minWidth: 660,
@@ -25,6 +35,15 @@ async function openWindow() {
       preload: join(__dirname, 'preload.js'),
     },
   });
+  if (process.platform === 'win32') {
+    win.setAppDetails({
+      appId: windowsAppId,
+      appIconPath: windowIcon,
+      appIconIndex: 0,
+      relaunchDisplayName: 'CaptainAI',
+      relaunchCommand: app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${app.getAppPath()}"`,
+    });
+  }
   // Keep the macOS Command shortcuts and accept a PC keyboard's Control keys.
   if (process.platform === 'darwin') {
     const contents = win.webContents;
@@ -66,6 +85,7 @@ else {
   app
     .whenReady()
     .then(async () => {
+      if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(pngIcon);
       const options = config(app.getPath('userData'), process.cwd());
       if (!existsSync(join(options.dir, 'offices.json')) && app.isPackaged) {
         const picked = await dialog.showOpenDialog({

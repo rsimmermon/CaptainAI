@@ -1,7 +1,7 @@
 // Assemble an unpacked, native app using the Electron distribution installed by npm.
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const manifest = require('../package.json');
 const source = path.dirname(require.resolve('electron/package.json'));
 const mac = process.platform === 'darwin';
@@ -26,16 +26,39 @@ fs.writeFileSync(
   }),
 );
 if (mac) {
+  fs.copyFileSync('assets/icon.icns', path.join(resources, 'CaptainAI.icns'));
   const plist = path.join(app, 'Contents', 'Info.plist');
   for (const [key, value] of [
+    ['CFBundleIconFile', 'CaptainAI.icns'],
     ['CFBundleName', 'CaptainAI'],
     ['CFBundleDisplayName', 'CaptainAI'],
     ['CFBundleIdentifier', 'app.captainai.desktop'],
   ])
     execFileSync('plutil', ['-replace', key, '-string', value, plist]);
+  if (spawnSync('plutil', ['-extract', 'CFBundleIconName', 'raw', plist]).status === 0)
+    execFileSync('plutil', ['-remove', 'CFBundleIconName', plist]);
   execFileSync('codesign', ['--force', '--deep', '--sign', '-', app]);
 } else {
   const ext = process.platform === 'win32' ? '.exe' : '';
-  fs.renameSync(path.join(out, 'electron' + ext), path.join(out, 'CaptainAI' + ext));
+  const binary = path.join(out, 'CaptainAI' + ext);
+  fs.renameSync(path.join(out, 'electron' + ext), binary);
+  if (process.platform === 'win32') {
+    const { NtExecutable, NtExecutableResource, Resource, Data } = require('resedit');
+    fs.mkdirSync(path.join(payload, 'assets'), { recursive: true });
+    fs.copyFileSync('assets/icon.ico', path.join(payload, 'assets', 'icon.ico'));
+    const exe = NtExecutable.from(fs.readFileSync(binary), { ignoreCert: true });
+    const resources = NtExecutableResource.from(exe);
+    const icons = Data.IconFile.from(fs.readFileSync('assets/icon.ico')).icons.map((icon) => icon.data);
+    const groups = Resource.IconGroupEntry.fromEntries(resources.entries);
+    for (const { id, lang } of groups.length ? groups : [{ id: 1, lang: 1033 }]) {
+      Resource.IconGroupEntry.replaceIconsForResource(resources.entries, id, lang, icons);
+    }
+    resources.outputResource(exe);
+    fs.writeFileSync(binary, Buffer.from(exe.generate()));
+  } else if (process.platform === 'linux') {
+    const installer = path.join(out, 'install-launcher.sh');
+    fs.copyFileSync('scripts/install-launcher.sh', installer);
+    fs.chmodSync(installer, 0o755);
+  }
 }
 console.log('Packaged app: ' + app);
