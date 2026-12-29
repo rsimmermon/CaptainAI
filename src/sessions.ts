@@ -15,11 +15,16 @@ export interface StoredSession {
   started?: number;
   task?: string;
   handoff?: string;
+  meteredTotal?: number;
 }
 export interface SessionTurn {
   key: string;
   id?: string;
   keepWarm: boolean;
+  native?: import('./guardrails').Guardrails['native'];
+  approve?: (description: string, signal: AbortSignal) => Promise<boolean>;
+  meter?: (tokens: number, cumulative?: boolean) => void;
+  toolResult?: (operation: string, failed: boolean) => boolean;
   record: (id: string, turnId?: string) => void;
   unavailable: () => void;
 }

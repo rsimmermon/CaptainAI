@@ -1,8 +1,9 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen, shell } from 'electron';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, screen, shell } from 'electron';
+import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, extname } from 'node:path';
 import { openProcessDetails } from './process-window';
+import { imageType } from './attachments';
 import { config, startHost } from './host';
 
 const updater = join(dirname(process.execPath), '..', 'Update.exe');
@@ -203,9 +204,21 @@ function handleInstallerEvent() {
   const event = process.argv[1];
   if (event === '--squirrel-firstrun') {
     void app.whenReady().then(async () => {
-      await dialog.showMessageBox({type: 'info', title: 'CaptainAI', message: 'CaptainAI was installed successfully.', detail: 'Open CaptainAI from the Start menu.'});
-      app.quit();
-    });
+      const completion = new BrowserWindow({
+        title: 'CaptainAI Setup', icon: windowIcon, width: 540, height: 366, useContentSize: true,
+        minWidth: 420, minHeight: 320, show: false, backgroundColor: '#f7f8f4',
+        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+      });
+      completion.setMenu(null);
+      completion.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      completion.webContents.on('will-navigate', event => event.preventDefault());
+      completion.once('closed', () => app.quit());
+      await completion.loadFile(join(__dirname, '..', 'web', 'install-complete.html'), {
+        query: { version: app.getVersion(), folder: dirname(process.execPath) },
+      });
+      completion.show();
+      completion.focus();
+    }).catch(error => { console.error('Could not display installation details.', error); app.exit(1); });
   } else if (['--squirrel-install', '--squirrel-updated', '--squirrel-uninstall'].includes(event)) {
     const action = event === '--squirrel-uninstall' ? '--removeShortcut' : '--createShortcut';
     execFile(updater, [action, basename(process.execPath)], {windowsHide:true}, err => app.exit(err ? 1 : 0));
@@ -234,6 +247,44 @@ else {
           properties: ['openDirectory'],
         });
         return picked.canceled ? null : picked.filePaths[0];
+      });
+      ipcMain.handle('output:web-image', async (event, address: string) => {
+        if (!trustedWindow(event)) throw Error('Unknown office window.');
+        const url = new URL(address);
+        if (!['https:', 'http:'].includes(url.protocol)) throw Error('Choose an HTTP image link.');
+        const response = await net.fetch(url.href, { credentials: 'omit', referrerPolicy: 'no-referrer',
+          signal: AbortSignal.timeout(30000) });
+        if (!response.ok || !response.body) throw Error('Could not download the image.');
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > 24 * 1024 * 1024) {
+            await reader.cancel();
+            throw Error('Web image exceeds the 24 MiB viewer limit.');
+          }
+          chunks.push(value);
+        }
+        const bytes = Buffer.concat(chunks);
+        const type = imageType(bytes);
+        // Only launch verified raster bytes, with an extension chosen by the host.
+        if (!type) throw Error('The image viewer supports web images in PNG, JPEG, GIF, and WebP format.');
+        const dir = mkdtempSync(join(app.getPath('temp'), 'captain-image-'));
+        const file = join(dir, 'image.' + type.split('/')[1]);
+        writeFileSync(file, bytes, {flag: 'wx', mode: 0o600});
+        const error = await shell.openPath(file);
+        if (error) throw Error(error);
+      });
+      ipcMain.handle('output:open', async (event, officeId, fileId, message, reference) => {
+        if (!trustedWindow(event)) throw Error('Unknown office window.');
+        const file = host.findOutput(officeId, fileId, message, reference);
+        if (!['.pdf','.xlsx','.docx','.pptx','.csv','.txt','.png','.jpg','.jpeg','.gif','.webp','.bmp','.tif','.tiff','.ico','.avif','.heic','.heif','.svg'].includes(extname(file).toLowerCase()))
+          throw Error('Download this file to open it.');
+        const error = await shell.openPath(file);
+        if (error) throw Error(error);
       });
       ipcMain.handle('composer:clipboard-image', async (event) => {
         if (!trustedWindow(event)) return null;

@@ -702,6 +702,14 @@ namespace Transcript {
   const CODE_SPAN = /(`+)([\s\S]+?)\1(?!`)/y;
   const NOTE_REF = /\[\^([^\]\s]+)\]/y;
   const AUTOLINK = /<((?:https?|mailto):[^>\s]+)>/y;
+  const BARE_URL = /https?:\/\/[^\s<>"'`\]]+/iy;
+  const ABSOLUTE_FILE = /(?:[a-z]:[\\/]|\/)[^<>:"|?*\r\n`]+?\.(?:pdf|md|markdown|xlsx|docx|pptx|csv|txt|png|jpe?g|gif|webp|bmp|tiff?|ico|avif|heic|heif|svg)(?=$|[\s),;.!?])/iy;
+  const BARE_FILE = /(?:file:\/\/\/|[a-z]:[\\/]|\.{0,2}[\\/])?(?:[\w.-]+[\\/])*[\w.-]+\.(?:pdf|md|markdown|xlsx|docx|pptx|csv|txt|png|jpe?g|gif|webp|bmp|tiff?|ico|avif|heic|heif|svg)(?![\w./\\])/iy;
+  const DOCUMENT = /\.(?:pdf|md|markdown|xlsx|docx|pptx|csv|txt|png|jpe?g|gif|webp|bmp|tiff?|ico|avif|heic|heif|svg)$/i;
+  function localDocument(path: string) {
+    return DOCUMENT.test(path) && !/^(?!file:\/\/\/|[a-z]:[\\/])[a-z][a-z0-9+.-]*:/i.test(path) &&
+      !/^(?:\/\/|\\\\)/.test(path);
+  }
   const EMAIL = /<([^\s@<>]+@[^\s@<>.]+\.[^\s@<>]+)>/y;
   /*
    * Dollar-delimited TeX, which is what agents actually emit far more often
@@ -823,6 +831,18 @@ namespace Transcript {
   function matchInline(text: string, at: number): Token | null {
     const before = at > 0 ? text[at - 1] : '';
 
+    if (!before || /[\s([{"'>:]/.test(before)) {
+      const url = take(BARE_URL, text, at);
+      if (url) {
+        let address = url[0].replace(/[.,;:!?]+$/, '');
+        while (address.endsWith(')') && address.split(')').length > address.split('(').length)
+          address = address.slice(0, -1);
+        return { node: linkNode(address, address), length: address.length };
+      }
+      const file = take(BARE_FILE, text, at) ?? take(ABSOLUTE_FILE, text, at);
+      if (file) return { node: linkNode(file[0], file[0]), length: file[0].length };
+    }
+
     const display = take(MATH_DISPLAY, text, at);
     if (display && looksLikeMath(display[1])) {
       return { node: mathNode(display[1], true, display[0]), length: display[0].length };
@@ -850,6 +870,7 @@ namespace Transcript {
       const el = document.createElement('code');
       el.className = 'chat-md-code-span';
       el.textContent = trimCodeSpan(code[2]);
+      if (localDocument(el.textContent)) return { node: linkNode(el.textContent, el.textContent), length: code[0].length };
       return { node: el, length: code[0].length };
     }
 
@@ -944,7 +965,7 @@ namespace Transcript {
       const destEnd = scanBalanced(text, labelEnd, '(', ')');
       if (destEnd < 0) return null;
       const inner = text.slice(labelEnd + 1, destEnd - 1).trim();
-      const parts = /^(\S*)(?:\s+"([^"]*)")?$/.exec(inner);
+      const parts = /^<([^>]+)>(?:\s+"([^"]*)")?$/.exec(inner) ?? /^(\S*)(?:\s+"([^"]*)")?$/.exec(inner);
       if (!parts) return null;
       const node = isImage
         ? imageNode(label, parts[1], parts[2])
@@ -994,17 +1015,26 @@ namespace Transcript {
    */
   function linkNode(label: string, href: string, title?: string): HTMLElement {
     const external = /^https?:\/\//i.test(href);
-    const el = document.createElement(external ? 'a' : 'span');
-    el.className = external ? 'chat-md-link' : 'chat-md-link-plain';
+    const local = !external && localDocument(href);
+    const el = document.createElement(external ? 'a' : local ? 'button' : 'span');
+    el.className = external || local ? 'chat-md-link' : 'chat-md-link-plain';
     el.title = title || href;
     if (external) {
       Object.assign(el, { href, target: '_blank', rel: 'noopener noreferrer' });
+      if (/\.(?:png|jpe?g|gif|webp)(?:[?#]|$)/i.test(href)) el.setAttribute('data-web-image', '');
     }
-    appendInline(el, label || href);
+    if (local) {
+      el.setAttribute('type', 'button');
+      el.setAttribute('data-file-reference', href);
+    }
+    if (!label || label === href || /https?:\/\//i.test(label) || local) el.textContent = label || href;
+    else appendInline(el, label);
     return el;
   }
 
   function imageNode(alt: string, src: string, title?: string): HTMLElement {
-    return linkNode(alt || src, src, title);
+    const node = linkNode(alt || src, src, title);
+    if (/^https?:\/\//i.test(src)) node.setAttribute('data-web-image', '');
+    return node;
   }
 }

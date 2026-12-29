@@ -13,6 +13,66 @@ function makeOffices(dir, root, runner) {
       Lead: { Name: 'Orchestrator', Engine: 'Codex' } });
   return host;
 }
+
+test('a Git receive hook waits for a phone decision and updates only the approved ref', async (t) => {
+  const { execFile, execFileSync } = require('node:child_process');
+  const asyncExec = require('node:util').promisify(execFile);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-receiver-'));
+  const remote = path.join(dir, 'remote.git'), work = path.join(dir, 'work');
+  const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
+  git('init','--bare',remote);
+  git('init','-b','main',work);
+  git('-C',work,'-c','user.name=Rob Simmermon','-c','user.email=robsimmtech@gmail.com',
+    'commit','--allow-empty','-m','Fixture');
+  const sha = git('-C',work,'rev-parse','HEAD');
+  const host = await startHost({ dir: path.join(dir,'host'), root: work, port: 0 });
+  t.after(() => { host.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const [origin,admin] = host.url.split('/#desktop=');
+  const call = async (endpoint, token, data) => {
+    const res = await fetch(origin + '/api/' + endpoint, { method: data ? 'POST' : 'GET',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: data ? JSON.stringify(data) : undefined });
+    if (!res.ok) throw Error(await res.text());
+    return res.json();
+  };
+  const [office] = await call('change',admin,{Action:'office',Name:'Demo',Root:work,
+    Lead:{Name:'Lead',Engine:'Custom',Command:process.execPath}});
+  const { token } = await call('pair-receiver',admin,{OfficeID:office.ID});
+  await assert.rejects(call('state',token), /pairing/);
+  const config = path.join(dir,'receiver.json');
+  fs.writeFileSync(config,JSON.stringify({origin,token}), {mode:0o600});
+  const quote = s => "'" + s.replaceAll('\\','/').replaceAll("'", "'\"'\"'") + "'";
+  for (const [hook,phase] of [['pre-receive','before'],['post-receive','after']])
+    fs.writeFileSync(path.join(remote,'hooks',hook), '#!/bin/sh\nexec ' + quote(process.execPath) + ' ' +
+      quote(path.resolve(__dirname,'../scripts/git-receiver.cjs')) + ' ' + phase + ' ' + quote(config) + '\n', {mode:0o755});
+  const state = async () => (await call('state',admin))[0];
+  const policy = { ...require('../dist/guardrails').defaultGuardrails, push:'ask' };
+  await call('change',admin,{Action:'guardrails',OfficeID:office.ID,Revision:(await state()).Revision,Guardrails:policy});
+  const { code } = await call('pair',admin,{});
+  const { token:phone } = await call('redeem','',{code});
+  async function attempt(choice) {
+    const push = asyncExec('git',['-C',work,'push',remote,'HEAD:refs/heads/main'],{timeout:15000})
+      .then(() => true, () => false);
+    let question;
+    for (let i=0; i<150 && !question; i++) {
+      question = (await state()).Questions.find(q => q.State === 'open');
+      if (!question) await new Promise(r => setTimeout(r,40));
+    }
+    assert.ok(question,'receiver opened a question');
+    assert.match(question.items[0].question,new RegExp(sha));
+    const answer = {Action:'answer',OfficeID:office.ID,ID:question.ID,
+      Answers:[{id:'receiver',choices:[choice],text:''}]};
+    await call('change',phone,answer);
+    await assert.rejects(call('change',admin,answer),/already answered/);
+    return push;
+  }
+  assert.equal(await attempt('deny'),false);
+  assert.equal(git('--git-dir',remote,'for-each-ref','refs/heads/main'),'');
+  assert.equal(await attempt('approve'),true);
+  assert.equal(git('--git-dir',remote,'rev-parse','main'),sha);
+  assert.ok((await state()).Inbox.some(m => m.Text.startsWith('Ref updated')));
+  assert.equal((await state()).Queue.length,0);
+});
 async function createOfficeViaApi(origin, headers, root) {
   const response = await fetch(origin + '/api/change', { method: 'POST', headers,
     body: JSON.stringify({ Action: 'office', Name: 'Test office', Root: root,
@@ -20,6 +80,164 @@ async function createOfficeViaApi(origin, headers, root) {
   assert.equal(response.status, 200);
   return (await response.json())[0];
 }
+
+test('managed Codex and Claude return a one-time decision on the live tool request', async (t) => {
+  const { codexTurn, releaseSession } = require('../dist/codex-server');
+  const { claudeTurn, releaseClaude } = require('../dist/claude-session');
+  const catalog = require('../dist/catalog');
+  const original = catalog.codexServerCommand;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-native-'));
+  t.after(async () => {
+    catalog.codexServerCommand = original;
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  });
+  function fixture() {
+    const claude = process.argv[2] === 'Claude';
+    const send = msg => console.log(JSON.stringify(msg));
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const m = JSON.parse(line);
+      if (claude) {
+        if (m.type === 'user') {
+          send({type:'system',subtype:'init',session_id:'thread'});
+          send({type:'control_request',request_id:'request',request:{subtype:'can_use_tool',tool_name:'Edit',input:{file_path:'report.md'},tool_use_id:'tool'}});
+        } else if (m.type === 'control_response')
+          send({type:'result',session_id:'thread',result:m.response.response.behavior,usage:{input_tokens:13,output_tokens:5}});
+      } else if (m.method === 'initialize') send({id:m.id,result:{}});
+      else if (m.method === 'thread/start' && m.params.approvalPolicy === 'untrusted')
+        send({id:m.id,result:{thread:{id:'thread'}}});
+      else if (m.method === 'turn/start' && m.params.approvalsReviewer === 'user') {
+        send({id:m.id,result:{turn:{id:'turn'}}});
+        setTimeout(() => send({id:100,method:'item/commandExecution/requestApproval',params:{
+          threadId:'thread',turnId:'turn',itemId:'tool',kind:'command',cwd:process.cwd(),command:'example'}}),10);
+      } else if (m.id === 100) {
+        send({method:'thread/tokenUsage/updated',params:{threadId:'thread',turnId:'turn',tokenUsage:{total:{totalTokens:18}}}});
+        send({method:'item/completed',params:{threadId:'thread',turnId:'turn',item:{type:'agentMessage',text:m.result.decision}}});
+        send({method:'turn/completed',params:{threadId:'thread',turn:{id:'turn',status:'completed'}}});
+      }
+    });
+  }
+  const script = path.join(dir,'fixture.cjs');
+  fs.writeFileSync(script,'(' + fixture.toString() + ')()');
+  catalog.codexServerCommand = () => ({executable:process.execPath,args:[script,'Codex']});
+  for (const engine of ['Codex','Claude']) for (const allow of [false,true]) {
+    const key = engine + allow, controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    let count = 0, tokens = 0;
+    const session = { key, keepWarm:false, native:'ask', record() {}, unavailable() {},
+      approve:async description => { count++; assert.match(description,/example|report\.md/); return allow; },
+      meter:n => { tokens += n; } };
+    try {
+      const value = engine === 'Codex' ?
+        await codexTurn({Name:'Worker'},dir,'test',true,session,[],controller.signal,()=>{},()=>{}) :
+        await claudeTurn('Worker',process.execPath,[script,'Claude'],dir,session,'{"type":"user"}\n',true,controller.signal,{usage(){},activity(){}});
+      assert.equal(value,engine === 'Codex' ? (allow ? 'accept' : 'decline') : (allow ? 'allow' : 'deny'));
+      assert.equal(count,1);
+      assert.equal(tokens,18);
+    } finally { clearTimeout(timeout); releaseSession(key); releaseClaude(key); controller.abort(); }
+  }
+});
+
+test('office token limits deduplicate usage, survive restart and release queued turns', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-budget-'));
+  let calls = 0;
+  const runner = async (_a,_cwd,_p,_w,_u,_s,_activity,_files,session) => {
+    calls++;
+    session.record('thread','turn' + calls);
+    session.meter(20,true);
+    session.meter(20,true);
+    return '{"Reply":"Reviewed"}';
+  };
+  let host = makeOffices(dir,dir,runner);
+  t.after(() => { host.stop(); fs.rmSync(dir,{recursive:true,force:true}); });
+  let o = host.list[0];
+  const edit = v => host.change({OfficeID:o.ID,Revision:o.Revision,...v});
+  const policy = {...require('../dist/guardrails').defaultGuardrails,dailyTokens:18};
+  edit({Action:'guardrails',Guardrails:policy});
+  edit({Action:'message',Text:'First'});
+  edit({Action:'message',Text:'Second'});
+  await new Promise(r => setImmediate(r));
+  assert.equal(o.DailyUsage.agents[o.Lead],20);
+  assert.equal(o.Queue.length,1);
+  host.stop();
+  host = makeOffices(dir,dir,runner); o = host.list[0];
+  await new Promise(r => setImmediate(r));
+  assert.equal(calls,1);
+  edit({Action:'guardrails',Guardrails:{...policy,dailyTokens:100}});
+  await new Promise(r => setImmediate(r));
+  assert.equal(calls,2);
+  assert.equal(o.DailyUsage.agents[o.Lead],20);
+  edit({Action:'guardrails',Guardrails:policy});
+  edit({Action:'message',Text:'Tomorrow'});
+  await new Promise(r => setImmediate(r));
+  assert.equal(calls,2);
+  // Advance the daily budget without also advancing the unrelated context automation.
+  for (const r of o.Automations) r.Enabled = false;
+  host.tick(Date.now() + 86400000);
+  await new Promise(r => setImmediate(r));
+  assert.equal(calls,3);
+});
+
+test('repeated failures pause the task and keep the follow-up queued until resume or cancellation', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'captain-failures-'));
+  let dispatch = true;
+  const host = makeOffices(dir,dir,async (agent,cwd,prompt,worker,usage,signal,activity,files,session) => {
+    if (worker) {
+      assert.equal(session.toolResult('test command',true),false);
+      assert.equal(session.toolResult('test command',true),true);
+      throw Error('Paused after repeated command failures.');
+    }
+    if (!dispatch) return '{"Reply":"Reviewed blocker"}';
+    dispatch = false;
+    const snapshot = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1));
+    return JSON.stringify({Task:{Title:'Run tests',Brief:'Verify',Assignee:snapshot.agents[1].ID},Dispatch:true});
+  });
+  t.after(() => {host.stop(); fs.rmSync(dir,{recursive:true,force:true});});
+  const o = host.list[0];
+  const edit = v => host.change({OfficeID:o.ID,Revision:o.Revision,...v});
+  edit({Action:'guardrails',Guardrails:{...require('../dist/guardrails').defaultGuardrails,failureLimit:2}});
+  edit({Action:'agent',Agent:{Name:'Worker',Engine:'Codex'}});
+  for (const action of ['resumeGuardrail','cancelTask']) {
+    dispatch = true;
+    edit({Action:'message',Text:'Verify'});
+    for (let i=0; i<30 && !Object.values(o.Failures || {}).some(v => v.paused); i++) await new Promise(r => setImmediate(r));
+    const id = o.Tasks.at(-1).ID;
+    assert.equal(o.Failures[id].paused,true);
+    assert.ok(o.Queue.some(job => job.TaskID === id));
+    edit({Action:action,ID:id});
+    for (let i=0; i<30 && (o.Queue.length || o.Running); i++) await new Promise(r => setImmediate(r));
+    assert.equal(o.Failures[id],undefined);
+    assert.equal(o.Queue.length,0);
+  }
+});
+
+test('receiver disconnect, timeout and host restart invalidate pending decisions', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'captain-expiry-'));
+  let host = makeOffices(dir,dir);
+  t.after(() => { host.stop(); fs.rmSync(dir,{recursive:true,force:true}); });
+  const office = host.list[0], token = host.pairReceiver(office.ID);
+  host.change({Action:'guardrails', OfficeID:office.ID, Revision:office.Revision,
+    Guardrails:{...require('../dist/guardrails').defaultGuardrails,push:'ask'}});
+  const batch = [{old:'0'.repeat(40),next:'1'.repeat(40),ref:'refs/heads/main'}];
+  const controller = new AbortController();
+  const pending = host.receive(token,'before',batch,controller.signal);
+  controller.abort();
+  assert.equal(await pending,false);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const timed = host.receive(token,'before',batch,new AbortController().signal);
+  t.mock.timers.tick(120001);
+  assert.equal(await timed,false);
+  const interrupted = host.receive(token,'before',batch,new AbortController().signal);
+  const snapshot = fs.readFileSync(path.join(dir,'offices.json'));
+  host.stop();
+  assert.equal(await interrupted,false);
+  fs.writeFileSync(path.join(dir,'offices.json'),snapshot);
+  host = makeOffices(dir,dir);
+  for (const q of host.list[0].Questions) {
+    assert.equal(q.State,'cancelled');
+    assert.throws(() => host.change({Action:'answer',OfficeID:office.ID,ID:q.ID,
+      Answers:[{id:'receiver',choices:['approve'],text:''}]}),/expired/);
+  }
+});
 
 test('an empty host waits for explicit office and orchestrator setup', () => {
   const { Offices } = require('../dist/office');
@@ -1288,6 +1506,11 @@ test('report instructions attach to the scheduled worker review and task complet
   assert.equal(calls.length, 3);
   assert.equal(o.Tasks[0].Status, 'Done');
   assert.equal(o.Tasks[0].AutomationNotice, 'Completion notice');
+  const completed = { ...o.Tasks[0] };
+  assert.throws(() => edit({ Action: 'task', Task: { ...completed, Status: 'To-Do' } }), /read-only/);
+  assert.throws(() => edit({ Action: 'task', Task: { ...completed, Title: 'Changed' } }), /read-only/);
+  assert.throws(() => edit({ Action: 'cancelTask', ID: completed.ID }), /read-only/);
+  assert.deepEqual(o.Tasks[0], completed);
   assert.deepEqual(
     o.Automations.filter(r => r.Enabled && r.When !== 'context').map((r) => r.History.map((x) => x.Outcome)),
     [['Posted'], ['Reviewed'], ['Posted']],
@@ -1554,7 +1777,11 @@ test('context maintenance compacts the measured session between turns and dedupl
     session.record('thread-one');
     if (reading) usage(reading);
     return '{"Reply":"Ready"}';
-  }, async (agent, cwd, key, id) => compactions.push([key, id]));
+  }, async (agent, cwd, key, id, focus, signal, meter) => {
+    compactions.push([key, id]);
+    meter(undefined);
+    meter(25);
+  });
   t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
   host.change({ Action: 'office', Name: 'Test', Root: dir, Lead: { Name: 'Lead', Engine: 'Codex' } });
   const [office] = host.list;
@@ -1575,6 +1802,7 @@ test('context maintenance compacts the measured session between turns and dedupl
   await turn();
   assert.deepEqual(compactions, [[office.ID + '/' + office.Lead + '/office', 'thread-one']]);
   assert.equal(rule.History[0].Outcome, 'Compacted');
+  assert.equal(office.DailyUsage.agents[office.Lead],25);
   host.tick(rule.Next);
   await drain();
   assert.equal(compactions.length, 1);
@@ -1687,4 +1915,43 @@ test('worker task switch uses the saved report and opens a fresh session only af
   assert.deepEqual(sessions,[undefined,'worker-1',undefined]);
   assert.equal(rule.History[0].Outcome,'Cleared');
   assert.ok(o.Inbox.some(m=>m.Text.includes('Task handoff: Verified task 2')));
+});
+
+test('worker outputs reach the operator and resolve only inside the recorded workspace', async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'captain-outputs-'));
+  const root=path.join(dir,'repo');fs.mkdirSync(root);
+  fs.writeFileSync(path.join(dir,'private.md'),'private');
+  const host=await startHost({dir,root,port:0}, async (agent,cwd,prompt,worker)=>{
+    if(worker){
+      fs.writeFileSync(path.join(cwd,'review.md'),'# Release review');
+      return JSON.stringify({Report:'See `review.md`',Outputs:['review.md','../private.md']});
+    }
+    const snap=JSON.parse(prompt.slice(prompt.indexOf('\n{')+1));
+    return snap.board.length ? '{"Reply":"The review is ready."}' : JSON.stringify({
+      Task:{Title:'Write review',Brief:'Create review.md',Assignee:agent.ID},Dispatch:true});
+  });
+  t.after(()=>{host.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const url=new URL(host.url);
+  const headers={Authorization:'Bearer '+url.hash.slice(9),'Content-Type':'application/json'};
+  let o=await createOfficeViaApi(url.origin,headers,root);
+  await fetch(url.origin+'/api/change',{method:'POST',headers,body:JSON.stringify({Action:'message',OfficeID:o.ID,Text:'Create a report'})});
+  for(let i=0;i<100;i++){
+    [o]=await (await fetch(url.origin+'/api/state',{headers})).json();
+    if(!o.Running&&!o.Queue.length)break;
+    await new Promise(r=>setTimeout(r,5));
+  }
+  const handoff=o.Inbox.find(m=>m.Text==='The review is ready.');
+  const report=o.Inbox.find(m=>m.Text==='See `review.md`');
+  assert.deepEqual(handoff.Outputs,report.Outputs);
+  assert.equal(handoff.Outputs.length,1);
+  const endpoint=url.origin+'/api/output/'+o.ID+'/';
+  assert.equal((await fetch(endpoint+handoff.Outputs[0].id)).status,401);
+  assert.equal(await (await fetch(endpoint+handoff.Outputs[0].id,{headers})).text(),'# Release review');
+  const ref=endpoint+'reference?message='+o.Inbox.indexOf(report)+'&path=';
+  assert.equal(await (await fetch(ref+'review.md',{headers})).text(),'# Release review');
+  assert.equal((await fetch(ref+'private.md',{headers})).status,404);
+  const failed=o.Inbox.findIndex(m=>m.Text.includes('Reported output unavailable'));
+  assert.equal((await fetch(endpoint+'reference?message='+failed+'&path=../private.md',{headers})).status,404);
+  fs.unlinkSync(path.join(root,'review.md'));
+  assert.equal((await fetch(endpoint+handoff.Outputs[0].id,{headers})).status,404);
 });

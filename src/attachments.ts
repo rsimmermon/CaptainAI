@@ -14,7 +14,7 @@ export interface Upload {
   data: string;
 }
 const maxBytes = 24 * 1024 * 1024;
-function imageType(b: Buffer) {
+export function imageType(b: Buffer) {
   if (b.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png';
   if (b[0] === 255 && b[1] === 216 && b[2] === 255) return 'image/jpeg';
   if (['GIF87a', 'GIF89a'].includes(b.toString('ascii', 0, 6))) return 'image/gif';

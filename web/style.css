@@ -493,6 +493,27 @@ main:has(.board) > header, .wrap:has(> .board) > .title { flex: none; }
 .dialoghead button {
   font-size: 25px;
 }
+#form:has(#cancel-task:not([hidden])) {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+}
+#form:has(#cancel-task:not([hidden])) > :is(.dialoghead, #fields, #formerror) {
+  grid-column: 1 / -1;
+}
+#cancel-task:not([hidden]) {
+  justify-self: start;
+  border: 1px solid #dfc7c4;
+  border-radius: 7px;
+  padding: 7px 12px;
+  background: white;
+  color: #933b32;
+}
+#cancel-task:hover { background: #fcf0ef; }
+.task-details dt { color: #516258; font-size: 13px; font-weight: 600; }
+.receiver-config { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.permission-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-details dd { margin: 3px 0 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 dialog {
   width: min(450px, 92vw);
   max-height: 90dvh;

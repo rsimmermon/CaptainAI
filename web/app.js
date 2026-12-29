@@ -148,6 +148,8 @@ async function change(values) {
 function dialog(title, fields, label, action) {
   $('#dialogtitle').textContent = title;
   $('#fields').innerHTML = fields;
+  $('#cancel-task').hidden = true;
+  $('#cancel-task').onclick = null;
   $('#submit').textContent = label;
   $('#submit').disabled = false;
   $('#formerror').textContent = '';
@@ -368,6 +370,7 @@ function showOfficeProperties(target) {
     '</dd><dt>Reasoning effort</dt><dd>' + esc(lead.Effort || 'Default') + '</dd></dl>' +
     '<p class="sub">The project folder stays fixed for this office. Open a new office to use another folder.</p>' +
     '<div class="office-card-actions"><button type="button" class="outline" id="office-lead-settings">Edit orchestrator</button>' +
+    '<button type="button" class="outline" id="office-guardrails">Permissions &amp; guardrails</button>' +
     '<button type="button" class="outline" id="office-delete"' +
     (target.Running ? ' disabled title="Wait for the current run to finish"' : '') + '>Delete office</button></div>',
     'Save office name', (v) => change({ Action: 'renameOffice', OfficeID: target.ID,
@@ -377,6 +380,51 @@ function showOfficeProperties(target) {
     editAgent(lead, target);
   };
   $('#office-delete').onclick = () => { $('#dialog').close(); confirmOfficeDeletion(target); };
+  $('#office-guardrails').onclick = () => { $('#dialog').close(); showGuardrails(target); };
+}
+function showGuardrails(target) {
+  const p = target.Guardrails || { repository: 'origin', branch: 'main', push: 'allow',
+    failureLimit: 0, dailyTokens: 0, agentDailyTokens: 0 };
+  const paused = Object.entries(target.Failures || {}).filter(([, v]) => v.paused);
+  const counts = target.DailyUsage?.day === new Date().toISOString().slice(0, 10) ? target.DailyUsage.agents : {};
+  const limit = (key, label) => '<label>' + label + '<input type="number" min="0" step="1" required name="' +
+    key + '" value="' + esc(p[key]) + '"></label>';
+  dialog('Permissions & guardrails',
+    '<fieldset><legend>Protected Git pushes</legend><p>Applies to pushes received by a self-managed Git server with the CaptainAI hooks installed. GitHub-hosted branches use GitHub rules.</p>' +
+    field('repository', 'Receiver name', p.repository, true) + field('branch', 'Protected branch', p.branch, true) +
+    select('push', 'When this branch receives a push', [['allow','Allow'],['ask','Ask me each time'],['block','Block']], p.push) +
+    '<p>' + (target.ReceiverSeen ? 'Last receiver contact: ' + esc(new Date(target.ReceiverSeen).toLocaleString()) :
+      target.ReceiverPaired ? 'Credential issued. Waiting for receiver contact.' : 'No receiver paired.') +
+    '</p><button type="button" class="outline" id="receiver-setup">Receiver setup</button></fieldset>' +
+    '<fieldset><legend>Worker permissions</legend>' +
+    select('native', 'Provider approval requests', [['default','Provider defaults'],['ask','Ask me once per request'],['block','Decline requests'],['files','Restricted file tools · Claude workers']], p.native || 'default') +
+    '<p>Codex reviews untrusted commands. Claude asks for Bash, Edit and Write. Restricted file tools confine Claude workers to workspace reads and approved edits, with shell tools disabled.</p></fieldset>' +
+    '<fieldset><legend>Run limits</legend><p>Zero disables a limit. Daily limits pause new turns and reset at midnight UTC.</p>' +
+    limit('failureLimit', 'Pause a task after repeated worker failures') +
+    limit('dailyTokens', 'Reported tokens per office per day') + limit('agentDailyTokens', 'Reported tokens per agent per day') +
+    target.Agents.map(a => '<p>' + esc(a.Name) + ' · ' + (a.Engine === 'Custom' ? 'usage unavailable' :
+      (counts[a.ID] || 0).toLocaleString() + ' tokens today') + '</p>').join('') +
+    paused.map(([id]) => '<button type="button" class="outline" data-guard-resume="' + esc(id) + '">Resume ' +
+      esc(target.Tasks.find(t => t.ID === id)?.Title || 'task') + '</button>').join('') + '</fieldset>',
+    'Save guardrails', v => change({ Action: 'guardrails', OfficeID: target.ID, Revision: target.Revision,
+      Guardrails: { version: 1, repository: v.repository, branch: v.branch, push: v.push, native: v.native,
+        failureLimit: Number(v.failureLimit), dailyTokens: Number(v.dailyTokens), agentDailyTokens: Number(v.agentDailyTokens) } }));
+  document.querySelectorAll('[data-guard-resume]').forEach(b => b.onclick = async () => {
+    try { await change({ Action: 'resumeGuardrail', OfficeID: target.ID, Revision: target.Revision, ID: b.dataset.guardResume });
+      $('#dialog').close(); } catch (err) { $('#formerror').textContent = err.message; }
+  });
+  $('#receiver-setup').onclick = () => {
+    $('#dialog').close();
+    dialog('Pair Git receiver',
+      '<p>On the receiving Git server, install git-receiver.cjs as described in the CaptainAI README. Keep its configuration readable only by the receiver account. Issuing a credential replaces the previous one.</p>',
+      'Issue receiver credential', async () => {
+        const { token } = await api({ OfficeID: target.ID }, '/api/pair-receiver');
+        $('#dialog').close();
+        dialog('Receiver configuration', '<p>Save this JSON on the receiving server. For a remote receiver, use the HTTPS address of your CaptainAI host.</p><pre class="receiver-config">' +
+          esc(JSON.stringify({ origin: location.origin, token }, null, 2)) + '</pre>', 'Close', () => {});
+        return false;
+      });
+  };
 }
 function confirmOfficeDeletion(target) {
   if (target.Running) return toast('Wait for the current office run to finish before deleting it.');
@@ -985,6 +1033,44 @@ function composer() {
     ' </div></form>'
   );
 }
+function chatFileButton(file, action) {
+  const thumbnail = /\.(png|gif|jpe?g|webp)$/i.test(file.name) && !(file.size > 2 * 1024 * 1024);
+  return '<button type="button" class="file-chip" data-' + action + '="' + esc(file.id) +
+    '" title="' + esc(file.relativePath || file.name) + '">' + (thumbnail ?
+      '<img alt="" hidden data-thumbnail="' + esc(file.id) + '">' : clipIcon) + esc(file.name) + '</button>';
+}
+const chatThumbnails = new Map();
+let thumbnailObserver;
+function bindChatThumbnails() {
+  thumbnailObserver?.disconnect();
+  const images = document.querySelectorAll('[data-thumbnail]');
+  if (!images.length) return;
+  thumbnailObserver ??= new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries) {
+      if (!isIntersecting || !target.isConnected) continue;
+      thumbnailObserver.unobserve(target);
+      const img = target.querySelector('[data-thumbnail]');
+      const url = '/api/output/' + encodeURIComponent(office.ID) + '/' + encodeURIComponent(img.dataset.thumbnail) + '?thumbnail=1';
+      if (!chatThumbnails.has(url)) {
+        const loaded = fetch(url, {headers:{Authorization:'Bearer ' + localStorage.getItem('captain-token')}})
+          .then(async response => response.ok ? URL.createObjectURL(await response.blob()) : '').catch(() => '');
+        chatThumbnails.set(url, loaded);
+        if (chatThumbnails.size > 24) {
+          const oldest = chatThumbnails.keys().next().value;
+          chatThumbnails.get(oldest).then(src => { if (src) URL.revokeObjectURL(src); });
+          chatThumbnails.delete(oldest);
+        }
+      }
+      chatThumbnails.get(url).then(src => {
+        if (src && img.isConnected) {
+          img.onload = () => { img.hidden = false; };
+          img.src = src;
+        }
+      });
+    }
+  });
+  images.forEach(img => thumbnailObserver.observe(img.parentElement));
+}
 function messageRow(e, index) {
   const expanded = expandedTurns.has(office.ID + '/' + index);
   const question = e.QuestionID && office.Questions?.find((q) => q.ID === e.QuestionID);
@@ -996,17 +1082,8 @@ function messageRow(e, index) {
     esc(new Date(e.Time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) +
     '</time></h3><div class="turn-body" id="turn-body-' + index + '" data-expanded="' + expanded +
     '"><div class="chat-bubble is-markdown" data-body="' + index + '"></div></div>' +
-    (e.Attachments || [])
-      .map(
-        (f) =>
-          '<button class="file-chip" data-download="' +
-          esc(f.id) +
-          '">' +
-          clipIcon +
-          esc(f.name) +
-          '</button>',
-      )
-      .join('') +
+    (e.Outputs || []).map(f => chatFileButton(f, 'output')).join('') +
+    (e.Attachments || []).map(f => chatFileButton(f, 'download')).join('') +
     (e.RetryJob
       ? '<p><strong>No work was dispatched.</strong> <button type="button" data-retry-decision="' +
         index +
@@ -1296,6 +1373,7 @@ function render() {
   document.querySelectorAll('[data-body]').forEach((node) => {
     Transcript.appendMessageText(node, office.Inbox[Number(node.dataset.body)].Text, true);
   });
+  bindChatThumbnails();
   const bodies = document.querySelectorAll('[data-body]');
   if (bodies.length) {
     turnObserver ??= new ResizeObserver(entries => {
@@ -1405,6 +1483,18 @@ function render() {
 function editTask(t = { Status: 'To-Do' }) {
   const rev = office.Revision,
     id = office.ID;
+  if (t.Status === 'Done' && t.ID) {
+    const assignee = office.Agents.find((agent) => agent.ID === t.Assignee);
+    const details = [
+      ['Title', t.Title],
+      ['Work brief', t.Brief || 'No work brief'],
+      ['Status', t.Status],
+      ['Assigned agent', assignee?.Name || 'Unassigned'],
+    ];
+    dialog('Task details', '<dl class="task-details">' + details.map(([label, value]) =>
+      '<dt>' + label + '</dt><dd>' + esc(value) + '</dd>').join('') + '</dl>', 'Close', () => {});
+    return;
+  }
   dialog(
     t.ID ? 'Edit task' : 'New task',
     field('Title', 'Title', t.Title, true) +
@@ -1420,12 +1510,12 @@ function editTask(t = { Status: 'To-Do' }) {
         'Assigned agent',
         [['', 'Unassigned'], ...office.Agents.map((a) => [a.ID, a.Name])],
         t.Assignee,
-      ) +
-      (t.ID ? '<button type="button" id="cancel-task">Cancel task…</button>' : ''),
+      ),
     'Save task',
     (v) => change({ Action: 'task', OfficeID: id, Revision: rev, Task: { ...v, ID: t.ID || '' } }),
   );
-  if (t.ID)
+  if (t.ID) {
+    $('#cancel-task').hidden = false;
     $('#cancel-task').onclick = () => {
       $('#dialog').close();
       dialog(
@@ -1435,6 +1525,7 @@ function editTask(t = { Status: 'To-Do' }) {
         () => change({ Action: 'cancelTask', OfficeID: id, Revision: rev, ID: t.ID }),
       );
     };
+  }
 }
 const roleTemplates = {
   'Software Engineer': {
@@ -1625,7 +1716,42 @@ async function editAgent(a = { Effort: 'medium' }, target = office) {
       loading.textContent = 'Could not read installed engines. ' + err.message;
   }
 }
+async function openChatFile(button) {
+  const id = button.dataset.output || button.dataset.download || '';
+  const reference = button.dataset.fileReference;
+  const message = Number(button.closest('[data-body]')?.dataset.body);
+  if (reference && !Number.isInteger(message)) throw Error('Open the file from its conversation.');
+  const file = id && office.Inbox.flatMap(m => [...(m.Outputs || []), ...(m.Attachments || [])]).find(f => f.id === id);
+  const name = file?.name || reference?.split(/[\\/]/).pop();
+  if (!name) throw Error('File unavailable.');
+  if (window.captainOutputs && /\.(pdf|xlsx|docx|pptx|csv|txt|png|jpe?g|gif|webp|bmp|tiff?|ico|avif|heic|heif|svg)$/i.test(name)) {
+    await window.captainOutputs.open(office.ID, id, message, reference);
+    return;
+  }
+  const endpoint = '/api/output/' + encodeURIComponent(office.ID) + '/' + encodeURIComponent(id || 'reference') +
+    (reference ? '?' + new URLSearchParams({message:String(message),path:reference}) : '');
+  const response = await fetch(endpoint, { headers: { Authorization: 'Bearer ' + localStorage.getItem('captain-token') } });
+  if (!response.ok) throw Error('File unavailable in the office workspace.');
+  const blob = await response.blob();
+  if (/\.(md|markdown)$/i.test(name) && blob.size <= 2 * 1024 * 1024) {
+    const text = await blob.text();
+    dialog(name, '<article class="output-preview chat-bubble is-markdown"></article>', 'Close', () => {});
+    Transcript.appendMessageText($('.output-preview'), text, true);
+    return;
+  }
+  const url = URL.createObjectURL(blob), link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
 document.addEventListener('click', (e) => {
+  const imageLink = e.target.closest('a[data-web-image]');
+  if (imageLink?.href && typeof window !== 'undefined' && window.captainOutputs && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+    e.preventDefault();
+    void window.captainOutputs.webImage(imageLink.href).catch(err => toast(err.message));
+    return;
+  }
   const btn = e.target.closest('button');
   if (!btn) return;
   if (btn.id === 'office-manager-cancel') return window.close();
@@ -1668,24 +1794,9 @@ document.addEventListener('click', (e) => {
     $('.question-tabs [aria-pressed="true"]').focus({ preventScroll: true });
     return;
   }
-  if (btn.dataset.download) {
-    const f = office.Inbox.flatMap((m) => m.Attachments || []).find(
-      (f) => f.id === btn.dataset.download,
-    );
-    if (f)
-      fetch('/api/attachment/' + encodeURIComponent(f.id), {
-        headers: { Authorization: 'Bearer ' + localStorage.getItem('captain-token') },
-      })
-        .then(async (r) => {
-          if (!r.ok) throw Error('Attachment unavailable.');
-          const url = URL.createObjectURL(await r.blob()),
-            link = document.createElement('a');
-          link.href = url;
-          link.download = f.name;
-          link.click();
-          setTimeout(() => URL.revokeObjectURL(url), 60000);
-        })
-        .catch((e) => toast(e.message));
+  if (btn.dataset.output || btn.dataset.fileReference || btn.dataset.download) {
+    void openChatFile(btn).catch(err => toast(err.message));
+    return;
   }
   if (btn.id === 'toggle-roster') {
     localStorage.setItem('captain-agent-tree/' + office.ID, expandedRoster() ? 'closed' : 'open');

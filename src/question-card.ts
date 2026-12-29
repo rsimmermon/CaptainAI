@@ -41,7 +41,10 @@ namespace OfficeQuestionCards {
     q.items.forEach((item, i) => {
       const group = add(form, 'fieldset');
       const legend = add(group, 'legend');
-      Transcript.appendMessageText(legend, item.question, true);
+      if (q.Gate) {
+        legend.textContent = item.question;
+        legend.className = 'permission-detail';
+      } else Transcript.appendMessageText(legend, item.question, true);
       const value = values[i];
       item.options.forEach((o, k) => {
         const label = add(group, 'label');

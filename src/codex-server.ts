@@ -30,6 +30,8 @@ class CodexServer {
   private timer?: NodeJS.Timeout;
   private onEvent?: (method: string, params: any) => void;
   private onExit?: (error: Error) => void;
+  private onApproval?: (p: any) => Promise<boolean>;
+  private approvals = new AbortController();
   private thread = '';
   private ready: Promise<void>;
   readonly shutdown = () => this.close();
@@ -57,7 +59,13 @@ class CodexServer {
       try {
         const msg = JSON.parse(line);
         if (msg.method && msg.id !== undefined) {
-          // The unattended runner never grants interactive permission requests.
+          if (msg.method === 'item/commandExecution/requestApproval') {
+            const handler = this.onApproval;
+            void Promise.resolve(handler?.(msg.params)).then(ok => {
+              if (!this.dead) this.send({ id: msg.id, result: { decision: ok && handler === this.onApproval ? 'accept' : 'decline' } });
+            }).catch(() => { if (!this.dead) this.send({ id: msg.id, result: { decision: 'decline' } }); });
+            return;
+          }
           this.send({
             id: msg.id,
             error: { code: -32601, message: 'Interactive requests are unavailable.' },
@@ -94,6 +102,7 @@ class CodexServer {
   close(error = Error('Codex session closed.')) {
     if (this.dead) return;
     this.dead = true;
+    this.approvals.abort();
     clearTimeout(this.timer);
     this.signal.removeEventListener('abort', this.shutdown);
     if (servers.get(this.key) === this) servers.delete(this.key);
@@ -104,7 +113,7 @@ class CodexServer {
     this.pending.clear();
     this.onExit?.(error);
   }
-  async compact(threadId: string, cwd: string) {
+  async compact(threadId: string, cwd: string, meter?: SessionTurn['meter']) {
     this.timer = setTimeout(() => this.close(Error('Codex compaction timed out.')), 30 * 60_000);
     await this.ready;
     const resumed = await this.request('thread/resume', { threadId, cwd, approvalPolicy: 'never', sandbox: 'read-only' });
@@ -114,6 +123,7 @@ class CodexServer {
       this.onExit = reject;
       this.onEvent = (method, p) => {
         if (p?.threadId !== threadId) return;
+        if (method === 'thread/tokenUsage/updated') meter?.(p.tokenUsage?.total?.totalTokens, true);
         if ((method === 'item/completed' && p.item?.type === 'contextCompaction') ||
             method === 'thread/compacted') compactTurn = p.turnId;
         if (method === 'turn/completed') {
@@ -147,11 +157,14 @@ class CodexServer {
     this.timer = setTimeout(() => this.close(Error('Codex turn timed out.')), 30 * 60_000);
     try {
       await this.ready;
+      const guarded = worker && session.native && session.native !== 'default';
+      const permissions = guarded ? { approvalPolicy: 'untrusted', approvalsReviewer: 'user' } :
+        { approvalPolicy: 'never' };
       if (!session.id || this.thread !== session.id) {
         const params = {
           cwd,
           model: agent.Model || undefined,
-          approvalPolicy: 'never',
+          ...permissions,
           sandbox: worker ? 'workspace-write' : 'read-only',
           ...(session.id ? { threadId: session.id } : {}),
         };
@@ -170,6 +183,17 @@ class CodexServer {
       }
       let turn = '',
         reply = '';
+      this.approvals = new AbortController();
+      const approved = new Set<string>();
+      this.onApproval = async p => {
+        if (session.native !== 'ask' || !worker || !turn || p?.turnId !== turn ||
+            p?.threadId !== this.thread || (p.kind && p.kind !== 'command') ||
+            !p.command || !p.cwd || p.networkApprovalContext || !session.approve) return false;
+        const detail = 'Allow this Codex command once?\nFolder: ' + p.cwd + '\nCommand: ' + p.command;
+        const allow = detail.length <= 16000 && await session.approve(detail, this.approvals.signal);
+        if (allow) approved.add(p.itemId);
+        return allow;
+      };
       const early: { method: string; params: any }[] = [];
       const completed = new Promise<string>((resolve, reject) => {
         this.onExit = reject;
@@ -180,6 +204,15 @@ class CodexServer {
             return;
           }
           if (p.turnId && turn && p.turnId !== turn) return;
+          if (method === 'thread/tokenUsage/updated') session.meter?.(p.tokenUsage?.total?.totalTokens, true);
+          if (method === 'item/completed' && p.item?.type === 'commandExecution' && approved.delete(p.item.id))
+            activity('Approved command outcome: ' + p.item.status + ' · ' + p.item.command);
+          if (method === 'item/completed' && p.item?.type === 'commandExecution' &&
+              typeof p.item.command === 'string' && typeof p.item.exitCode === 'number' &&
+              session.toolResult?.(p.item.command, p.item.exitCode !== 0)) {
+            this.close(Error('Paused after repeated command failures.'));
+            return;
+          }
           if (method === 'thread/tokenUsage/updated' && p.tokenUsage?.modelContextWindow) {
             const count = p.tokenUsage.last?.totalTokens;
             if (Number.isFinite(count))
@@ -210,7 +243,7 @@ class CodexServer {
         cwd,
         model: agent.Model || undefined,
         effort: agent.Effort || undefined,
-        approvalPolicy: 'never',
+        ...permissions,
         input: [
           { type: 'text', text: prompt },
           ...files.filter((f) => f.image).map((f) => ({ type: 'localImage', path: f.path })),
@@ -231,6 +264,8 @@ class CodexServer {
       this.close();
       throw err;
     } finally {
+      this.approvals.abort();
+      this.onApproval = undefined;
       this.onEvent = undefined;
       this.onExit = undefined;
     }
@@ -272,12 +307,12 @@ export async function readCodexResult(
   }
 }
 
-export async function compactCodex(key: string, name: string, cwd: string, thread: string, signal: AbortSignal) {
+export async function compactCodex(key: string, name: string, cwd: string, thread: string, signal: AbortSignal, meter?: SessionTurn['meter']) {
   releaseSession(key);
   signal.throwIfAborted();
   const server = new CodexServer(key, name, cwd, signal);
   try {
-    await server.compact(thread, cwd);
+    await server.compact(thread, cwd, meter);
   } finally {
     server.close();
   }

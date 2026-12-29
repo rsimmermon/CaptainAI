@@ -1287,3 +1287,9 @@ body.home-open {
 .launch-preview { grid-column: 1 / -1; min-width: 0; font-size: 13px; }
 .launch-preview pre { margin: 4px 0; padding: 12px; background: #182325; color: #edf4eb; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .launch-preview code { font: 13px/1.5 Consolas, "Courier New", monospace; }
+
+dialog:has(.output-preview) { width: min(880px, 94vw); }
+.output-preview { font: 14px/1.55 system-ui, sans-serif; max-height: 65dvh; overflow: auto; }
+button.chat-md-link { display: inline; padding: 0; font: inherit; }
+
+.file-chip [data-thumbnail] { max-width: 96px; max-height: 60px; border-radius: 4px; object-fit: contain; }

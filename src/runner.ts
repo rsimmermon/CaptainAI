@@ -33,6 +33,7 @@ export function commandFor(
   worker: boolean,
   files: Attachment[] = [],
   sessionMode = false,
+  native: SessionTurn['native'] = 'default',
 ) {
   if (sessionMode && a.Engine === 'Codex') return codexServerCommand();
   let executable: string, args: string[];
@@ -48,11 +49,20 @@ export function commandFor(
     ];
     if (!worker) args.push('--strict-mcp-config', '--tools', files.some((f) => !f.image) ? 'Read' : '');
     const directories = new Set(files.filter((f) => !f.image).map((f) => dirname(f.path)));
+    if (worker && native === 'files' && directories.size)
+      throw Error('Restricted file tools cannot extend the writable workspace for a file attachment.');
     for (const directory of directories) args.push('--add-dir', directory);
     if (files.some((f) => f.image)) args.push('--input-format', 'stream-json');
     if (a.Model) args.push('--model', a.Model);
     if (a.Effort) args.push('--effort', a.Effort);
     if (sessionMode && !args.includes('--input-format')) args.push('--input-format', 'stream-json');
+    if (worker && native !== 'default') {
+      args[args.indexOf('--permission-mode') + 1] = 'default';
+      args.push('--permission-prompt-tool', 'stdio', '--strict-mcp-config', '--safe-mode',
+        '--tools', native === 'files' ? 'Read,Glob,Grep,Edit,Write' : 'Read,Glob,Grep,Bash,Edit,Write', '--settings',
+        JSON.stringify({ permissions: { ask: ['Bash', 'Edit', 'Write'] } }));
+      if (native === 'files') args.push('--restricted');
+    }
   } else if (a.Engine === 'Codex') {
     executable = 'codex';
     args = [
@@ -81,8 +91,8 @@ export function commandFor(
   return { executable, args };
 }
 
-export function launchPreview(agent: LaunchSettings, cwd: string, worker: boolean, sessionID?: string) {
-  const cmd = commandFor(agent, cwd, '{prompt}', worker, [], true);
+export function launchPreview(agent: LaunchSettings, cwd: string, worker: boolean, sessionID?: string, native?: SessionTurn['native']) {
+  const cmd = commandFor(agent, cwd, '{prompt}', worker, [], true, native);
   const args = agent.Engine === 'Claude' ? claudeLaunchArgs(cmd.args, sessionID) : cmd.args;
   const windows = process.platform === 'win32';
   function quote(value: string) {
@@ -113,7 +123,7 @@ export const runAgent: Runner = (
       resolve(codexTurn(agent, root, prompt, worker, session, files, signal, activity, onUsage));
       return;
     }
-    const { executable, args } = commandFor(agent, root, prompt, worker, files, Boolean(session));
+    const { executable, args } = commandFor(agent, root, prompt, worker, files, Boolean(session), session?.native);
 
     const images = files.filter((f) => f.image);
     const input =
@@ -271,12 +281,12 @@ export const runAgent: Runner = (
     });
   });
 
-export async function compactSession(agent: Agent, cwd: string, key: string, id: string, focus: string, signal: AbortSignal) {
-  if (agent.Engine === 'Codex') return compactCodex(key, agent.Name, cwd, id, signal);
+export async function compactSession(agent: Agent, cwd: string, key: string, id: string, focus: string, signal: AbortSignal, meter?: SessionTurn['meter']) {
+  if (agent.Engine === 'Codex') return compactCodex(key, agent.Name, cwd, id, signal, meter);
   if (agent.Engine !== 'Claude') throw Error('This adapter has no persistent session to compact.');
   const { executable, args } = commandFor(agent, cwd, '', false, [], true);
   const input = JSON.stringify({ type: 'user', message: { role: 'user', content: '/compact ' + focus } }) + '\n';
   await claudeTurn(agent.Name, executable, args, cwd, {
-    key, id, keepWarm: false, record() {}, unavailable() {},
+    key, id, keepWarm: false, meter, record() {}, unavailable() {},
   }, input, false, signal, { compact: true, usage() {}, activity() {} });
 }

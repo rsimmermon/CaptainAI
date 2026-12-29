@@ -1,5 +1,6 @@
 import { contextTrigger, seedOfficeRules, makeRule, nextTime, record, skipReason, type Rule, type Signal } from './automations';
 import { localExecutable } from './catalog';
+import { defaultGuardrails, guardrails, refUpdates, type Guardrails } from './guardrails';
 import { agentWorktree } from './worktree';
 import { randomInt, randomUUID } from 'node:crypto';
 import {
@@ -12,6 +13,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { reportedOutputs, type OutputFile } from './outputs';
 import { storeAttachments, type Attachment, type Upload } from './attachments';
 import { dirname, isAbsolute, join } from 'node:path';
 import { changedRows, fingerprint, type SessionTurn, type StoredSession } from './sessions';
@@ -29,6 +31,7 @@ import {
 } from './questions';
 
 interface OfficeQuestion extends Request {
+  Gate?: 'receiver' | 'provider';
   SubjectAgentID?: string;
   ID: string;
   OfficeID: string;
@@ -71,6 +74,7 @@ export interface Task {
   Assignee: string;
 }
 interface Message {
+  Outputs?: OutputFile[];
   RunID?: string;
   RetryJob?: Job;
   QuestionID?: string;
@@ -83,6 +87,7 @@ interface Message {
   TaskID: string;
 }
 interface Job {
+  Outputs?: OutputFile[];
   RuleIDs?: string[];
   AutomationRuns?: string[];
   AutomationNotes?: string[];
@@ -103,6 +108,11 @@ interface Job {
   Depth: number;
 }
 export interface Office {
+  Guardrails?: Guardrails;
+  ReceiverKeyHash?: string;
+  ReceiverSeen?: string;
+  DailyUsage?: { day: string; agents: Record<string, number> };
+  Failures?: Record<string, { reason: string; count: number; paused: boolean }>;
   ID: string;
   Name: string;
   Root: string;
@@ -129,6 +139,7 @@ export interface Office {
   };
 }
 interface Change {
+  Guardrails?: Guardrails;
   Rule?: Partial<Rule>;
   Answers?: unknown;
   Attachments?: Upload[];
@@ -305,7 +316,7 @@ function parkInterrupted(o: Office, job: Job) {
 
 function enqueueAnswers(o: Office, q: OfficeQuestion) {
   const related = o.Questions.filter(
-    (v) => v.ID === q.ID || (q.TaskID && v.TaskID === q.TaskID && v.AgentID === q.AgentID),
+    (v) => !v.Gate && (v.ID === q.ID || (q.TaskID && v.TaskID === q.TaskID && v.AgentID === q.AgentID)),
   );
   if (related.some((v) => v.blocking && ['review', 'open'].includes(v.State))) return;
   const waiting = related.filter((v) => v.Delivery === 'waiting');
@@ -363,7 +374,7 @@ function answer(o: Office, q: OfficeQuestion, raw: unknown, author: string, refe
       description + (reference ? '\nReference: ' + reference : ''),
     );
 
-  enqueueAnswers(o, q);
+  if (!q.Gate) enqueueAnswers(o, q);
 }
 function review(o: Office, brief: string, task = '', depth = 0) {
   const job: Job = { Kind: 'review', AgentID: o.Lead, Brief: brief, TaskID: task, Depth: depth };
@@ -421,6 +432,7 @@ export class Offices {
   private timer: NodeJS.Timeout;
   private stopped = false;
   private controller = new AbortController();
+  private receives = new Map<string, (allow: boolean) => void>();
   constructor(
     dir: string,
     _root: string,
@@ -435,6 +447,11 @@ export class Offices {
       for (const t of o.Tasks) if (t.Status === 'Blocked') t.BlockedSince ??= Date.now();
       o.Questions ??= [];
       let migrated = seedOfficeRules(o);
+      for (const q of o.Questions.filter(q => q.Gate && q.State === 'open')) {
+        q.State = 'cancelled';
+        questionEvent(o, q, 'Host', 'You', 'Permission request expired when the host restarted.');
+        migrated = true;
+      }
       for (const a of o.Agents) {
         if (a.ID === o.Lead) {
           for (const key of ['Role', 'Description', 'Goals'] as const) {
@@ -599,7 +616,8 @@ export class Offices {
       }
       const cwd = agent.Workspace === 'worktree' ? agent.WorkPath : o.Root;
       if (!cwd) throw Error('Agent worktree unavailable.');
-      await this.compact(agent, cwd, o.ID + '/' + lane, session, rule.Message, this.controller.signal);
+      await this.compact(agent, cwd, o.ID + '/' + lane, session, rule.Message, this.controller.signal,
+        (value, cumulative) => this.recordUsage(o, j, stored, true, value, cumulative));
       if (this.stopped) return;
       stored.compacted = true;
       stored.usage = undefined;
@@ -638,6 +656,10 @@ export class Offices {
     if (this.stopped) return;
     for (const o of this.list) {
       let dirty = false;
+      if (o.DailyUsage && o.DailyUsage.day !== new Date(now).toISOString().slice(0, 10)) {
+        delete o.DailyUsage;
+        dirty = true;
+      }
       for (const r of o.Automations) {
         if (!r.Enabled) continue;
         if (r.When === 'context' && r.Next && r.Next <= now) {
@@ -769,8 +791,9 @@ export class Offices {
     };
   }
   view() {
-    return this.list.map(({ Sessions, SessionNotes, Flight, ...office }) => ({
+    return this.list.map(({ Sessions, SessionNotes, Flight, ReceiverKeyHash, ...office }) => ({
       ...office,
+      ReceiverPaired: Boolean(ReceiverKeyHash),
       Agents: office.Agents.map((agent) => {
         const keys = ['/office', '/work'].map((suffix) => agent.ID + suffix);
         const warm = keys.some(
@@ -782,6 +805,7 @@ export class Offices {
     }));
   }
   stop() {
+    for (const finish of this.receives.values()) finish(false);
     clearInterval(this.timer);
     this.stopped = true;
     this.controller.abort();
@@ -801,6 +825,65 @@ export class Offices {
   private persist() {
     writeFileSync(this.path + '.tmp', JSON.stringify(this.list), { mode: 0o600 });
     renameSync(this.path + '.tmp', this.path);
+  }
+  pairReceiver(id: string) {
+    const o = this.list.find(v => v.ID === id);
+    if (!o) throw Error('Unknown office.');
+    if (o.Questions.some(q => q.Gate === 'receiver' && q.State === 'open')) throw Error('Resolve the pending push first.');
+    const token = randomUUID() + randomUUID();
+    o.ReceiverKeyHash = fingerprint(token);
+    delete o.ReceiverSeen;
+    this.save(o);
+    return token;
+  }
+  async receive(token: string, phase: string, updates: unknown, signal: AbortSignal) {
+    const o = this.list.find(v => v.ReceiverKeyHash === fingerprint(token));
+    if (!o) throw Error('Receiver credential unavailable.');
+    const policy = o.Guardrails || defaultGuardrails;
+    const batch = refUpdates(updates);
+    const update = batch.find(v => v.ref === 'refs/heads/' + policy.branch);
+    if (phase !== 'before' && phase !== 'after') throw Error('Unknown receiver phase.');
+    o.ReceiverSeen = new Date().toISOString();
+    if (!update) { this.save(o); return true; }
+    const detail = policy.repository + ' · ' + update.ref + '\n' + update.old + ' → ' + update.next;
+    if (phase === 'after' || policy.push !== 'ask' || batch.length !== 1) {
+      const allow = phase === 'after' || policy.push === 'allow';
+      event(o, 'Git receiver', 'You', (phase === 'after' ? 'Ref updated' : allow ? 'Push permitted' :
+        batch.length !== 1 ? 'Push blocked. Submit the protected ref separately' : 'Push blocked') + '\n' + detail);
+      this.save(o);
+      return allow;
+    }
+    return this.askOnce(o, 'receiver', 'Permit this Git update once?\n' + detail, signal);
+  }
+  private askOnce(o: Office, gate: 'receiver' | 'provider', detail: string, signal: AbortSignal, job?: Job) {
+    signal.throwIfAborted();
+    const id = randomUUID();
+    const q: OfficeQuestion = {
+      ...parseRequest({ kind: 'permission', items: [{ id: gate, question: detail }] }),
+      ID: id, Gate: gate, OfficeID: o.ID, AgentID: job?.AgentID || o.Lead, TaskID: job?.TaskID || '', RunID: job?.RunID || id,
+      State: 'open', Created: new Date().toISOString(),
+      Source: job || { Kind: 'review', AgentID: o.Lead, TaskID: '', Depth: 0, Brief: detail },
+    };
+    o.Questions.push(q);
+    questionEvent(o, q, gate === 'receiver' ? 'Git receiver' : o.Agents.find(a => a.ID === q.AgentID)!.Name, 'You', detail);
+    this.save(o);
+    return new Promise<boolean>((resolve) => {
+      const expire = () => finish(false);
+      const timer = setTimeout(expire, 120000);
+      const finish = (allow: boolean) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', expire);
+        this.receives.delete(id);
+        if (q.State === 'open') {
+          q.State = 'cancelled';
+          questionEvent(o, q, 'Host', 'You', 'Permission request expired. A new operation requires a new decision.');
+          this.save(o);
+        }
+        resolve(allow);
+      };
+      this.receives.set(id, finish);
+      signal.addEventListener('abort', expire, { once: true });
+    });
   }
   change(c: Change) {
     if (c.Action === 'office') {
@@ -862,6 +945,7 @@ export class Offices {
       throw Error('The office changed. Reopen this form to apply your edit.');
     if (c.Action === 'deleteOffice') {
       if (o.Running) throw Error('Wait for the current office run to finish before deleting it.');
+      if (o.Questions.some(q => q.Gate && q.State === 'open')) throw Error('Resolve pending permission requests first.');
       if (c.ConfirmName !== o.Name) throw Error('Type the office name exactly to confirm deletion.');
       const index = this.list.indexOf(o);
       this.list.splice(index, 1);
@@ -878,6 +962,25 @@ export class Offices {
     }
     const lead = o.Agents.find((a) => a.ID === o.Lead)!;
     switch (c.Action) {
+      case 'guardrails': {
+        if (o.Running || o.Questions.some(q => q.Gate && q.State === 'open'))
+          throw Error('Wait for the current run and pending push decisions to finish.');
+        const policy = guardrails(c.Guardrails);
+        if (policy.native === 'files' && o.Agents.some(a => a.ID !== o.Lead && a.Engine !== 'Claude'))
+          throw Error('Restricted file tools require Claude for every worker.');
+        if ((policy.native !== 'default' || policy.dailyTokens || policy.agentDailyTokens) &&
+            o.Agents.some(a => a.Engine === 'Custom'))
+          throw Error('Custom commands cannot enforce provider approvals or report token usage. Change their engine first.');
+        o.Guardrails = policy;
+        event(o, 'You', 'Office', 'Updated office permissions and guardrails.');
+        break;
+      }
+      case 'resumeGuardrail': {
+        if (!c.ID || !o.Failures?.[c.ID]?.paused) throw Error('This task is not paused.');
+        delete o.Failures[c.ID];
+        event(o, 'You', 'Office', 'Resumed task after repeated run failures.', c.ID);
+        break;
+      }
       case 'renameOffice': {
         o.Name = required(c.Name, 'an office name');
         event(o, 'You', 'Office', 'Renamed office to ' + o.Name + '.');
@@ -918,12 +1021,22 @@ export class Offices {
       case 'answer': {
         const q = o.Questions.find((v) => v.ID === c.ID);
         if (!q) throw Error('Unknown question.');
+        if (q.Gate) {
+          const finish = this.receives.get(q.ID);
+          if (!finish || q.State !== 'open') throw Error('This permission request has expired or was already answered.');
+          answer(o, q, c.Answers, 'operator');
+          q.Delivery = 'delivered';
+          this.save(o);
+          finish(q.Answer!.values[0].choices[0] === 'approve');
+          return;
+        }
         answer(o, q, c.Answers, 'operator');
         break;
       }
       case 'cancelTask': {
         const task = o.Tasks.find((t) => t.ID === c.ID);
         if (!task) throw Error('Unknown task.');
+        if (task.Status === 'Done') throw Error('Completed tasks are read-only.');
         if (o.Running?.TaskID === task.ID) throw Error('Wait for the active turn to finish.');
         for (const j of o.Queue.filter((j) => j.TaskID === task.ID))
           this.finishAutomation(o, j, 'Task cancelled');
@@ -933,6 +1046,7 @@ export class Offices {
           if (q.Delivery === 'waiting' || q.Delivery === 'queued') q.Delivery = 'cancelled';
         }
         o.Tasks = o.Tasks.filter((t) => t.ID !== task.ID);
+        if (o.Failures) delete o.Failures[task.ID];
         event(o, 'You', lead.Name, 'Cancelled task: ' + task.Title, task.ID);
         break;
       }
@@ -970,10 +1084,11 @@ export class Offices {
       case 'task': {
         if (!c.Task) throw Error('Missing task.');
         const prior = o.Tasks.find((t) => t.ID === c.Task!.ID)?.Status;
+        if (prior === 'Done') throw Error('Completed tasks are read-only.');
         const t = saveTask(o, c.Task);
         event(o, 'You', lead.Name, t.Title + ' · ' + t.Status, t.ID);
         const job = review(o, 'Review this task update.', t.ID);
-        if (t.Status === 'Done' && prior !== 'Done')
+        if (t.Status === 'Done')
           this.fire(o, { when: 'done', agent: t.Assignee, task: t }, job);
         break;
       }
@@ -981,6 +1096,11 @@ export class Offices {
         const a = c.Agent;
         if (!a || !['Claude', 'Codex', 'Custom'].includes(a.Engine))
           throw Error('Choose an engine.');
+        if (a.Engine === 'Custom' && (o.Guardrails?.dailyTokens || o.Guardrails?.agentDailyTokens ||
+            (o.Guardrails?.native && o.Guardrails.native !== 'default')))
+          throw Error('Custom commands do not support this office’s provider approvals or token limits.');
+        if (o.Guardrails?.native === 'files' && a.ID !== o.Lead && a.Engine !== 'Claude')
+          throw Error('Restricted file tools require a Claude worker.');
         const old = o.Agents.find((v) => v.ID === a.ID);
         if (a.ID && !old) throw Error('Unknown agent.');
         if (old && o.Running?.AgentID === old.ID) throw Error('Wait for this run to finish.');
@@ -1062,6 +1182,42 @@ export class Offices {
     this.save(o);
     this.schedule();
   }
+  private recordUsage(o: Office, j: Job, stored: StoredSession | undefined, existingSession: boolean, value: number, cumulative = false) {
+    if (this.stopped || o.Running !== j || !Number.isSafeInteger(value) || value < 0) return;
+    if (!stored) return;
+    const limits = o.Guardrails || defaultGuardrails;
+    const delta = cumulative ? Math.max(0, value - (stored.meteredTotal ?? (existingSession ? value : 0))) : value;
+    if (cumulative) stored.meteredTotal = value;
+    const day = new Date().toISOString().slice(0, 10);
+    if (o.DailyUsage?.day !== day) o.DailyUsage = { day, agents: {} };
+    const counts = o.DailyUsage.agents, previous = counts[j.AgentID] || 0;
+    const before = Object.values(counts).reduce((sum, n) => sum + n, 0);
+    counts[j.AgentID] = previous + delta;
+    if ((limits.dailyTokens && before < limits.dailyTokens && before + delta >= limits.dailyTokens) ||
+        (limits.agentDailyTokens && previous < limits.agentDailyTokens && counts[j.AgentID] >= limits.agentDailyTokens))
+      event(o, 'Host', 'You', 'Daily token threshold reached. Further affected turns wait until midnight UTC or a limit change.', j.TaskID);
+    else if ((limits.dailyTokens && before < limits.dailyTokens * 0.8 && before + delta >= limits.dailyTokens * 0.8) ||
+        (limits.agentDailyTokens && previous < limits.agentDailyTokens * 0.8 && counts[j.AgentID] >= limits.agentDailyTokens * 0.8))
+      event(o, 'Host', 'You', 'Reported usage reached 80% of a daily token limit.', j.TaskID);
+    this.save(o);
+  }
+  private trackFailure(o: Office, j: Job, operation: string, failed: boolean) {
+    const limit = o.Guardrails?.failureLimit;
+    if (!limit || !j.TaskID || j.Kind !== 'work') return false;
+    const state = o.Failures ??= {};
+    const reason = fingerprint(operation);
+    if (!failed) {
+      if (state[j.TaskID]?.reason === reason && !state[j.TaskID].paused) delete state[j.TaskID];
+      return false;
+    }
+    const count = state[j.TaskID]?.reason === reason ? state[j.TaskID].count + 1 : 1;
+    state[j.TaskID] = { reason, count, paused: count >= limit };
+    if (count === 1 || count === limit)
+      event(o, 'Host', 'You', (count >= limit ? 'Task paused' : 'Worker failure') +
+        ' (' + count + '/' + limit + '): ' + operation.slice(0, 400), j.TaskID);
+    this.save(o);
+    return count >= limit;
+  }
   private schedule() {
     setImmediate(() => {
       if (!this.stopped)
@@ -1069,7 +1225,17 @@ export class Offices {
     });
   }
   private async next(o: Office) {
-    const j = o.Queue.shift()!;
+    const limits = o.Guardrails || defaultGuardrails;
+    const counts = o.DailyUsage?.day === new Date().toISOString().slice(0, 10) ? o.DailyUsage.agents : {};
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    const index = o.Queue.findIndex(job => {
+      if (o.Flight) return job.RunID === o.Flight.run;
+      if (o.Failures?.[job.TaskID]?.paused) return false;
+      if (limits.dailyTokens && total >= limits.dailyTokens) return false;
+      return !limits.agentDailyTokens || (counts[job.AgentID] || 0) < limits.agentDailyTokens;
+    });
+    if (index < 0) return;
+    const [j] = o.Queue.splice(index, 1);
     // Older offices may have queued operator messages directly for a worker.
     if (j.Kind === 'chat' && j.MessageID && !j.DeliveryIDs?.length) {
       j.RequestedAgentID = j.AgentID;
@@ -1128,6 +1294,8 @@ export class Offices {
     const origin = j.RuleIDs ?? [];
     const roleBrief = JSON.stringify({ role: a.Role, description: a.Description, goals: a.Goals });
     try {
+      if (j.Kind === 'work' && limits.native === 'files' && a.Engine !== 'Claude')
+        throw Error('This assignment requires a Claude worker under the office’s restricted file policy.');
       let cwd = o.Root;
       let policy = 'Use the shared office folder for this turn. Do not create a separate worktree.';
       if (flight?.sent && a.Workspace === 'worktree') {
@@ -1149,6 +1317,7 @@ export class Offices {
       const key = o.ID + '/' + lane;
       const scope = fingerprint([
         a.Engine, cwd, a.Model, a.Command, a.Args, a.Workspace,
+        ...(limits.native && limits.native !== 'default' ? [limits.native] : []),
         ...(a.Engine === 'Claude' && j.Kind !== 'work' ? ['strict-mcp-config'] : []),
       ]);
       const sessions = (o.Sessions ??= {});
@@ -1179,6 +1348,10 @@ export class Offices {
           ? undefined
           : {
               key,
+              native: j.Kind === 'work' ? limits.native : 'default',
+              approve: (detail, signal) => this.askOnce(o, 'provider', detail, signal, j),
+              meter: (value, cumulative) => this.recordUsage(o, j, sessions[lane], Boolean(prior), value, cumulative),
+              toolResult: (operation, failed) => this.trackFailure(o, j, operation, failed),
               id: prior?.id,
               keepWarm: a.ID === o.Lead && j.Kind !== 'work',
               record: (id, turn) => {
@@ -1224,7 +1397,7 @@ export class Offices {
           : undefined;
       let prompt =
         j.Kind === 'work'
-          ? 'Perform this assignment in the office repo. Your orchestrator assigns all work. Report only to the orchestrator with results, verification, blockers and any next step you recommend. Stay within this assignment. Your role profile: ' +
+          ? 'Perform this assignment in the office repo. Your orchestrator assigns all work. Report only to the orchestrator with results, verification, blockers and any next step you recommend. For files created for the operator, return JSON with Report and Outputs (an array of actual file paths relative to your working directory). Stay within this assignment. Your role profile: ' +
             roleBrief +
             ' ' +
             protocol +
@@ -1301,7 +1474,7 @@ export class Offices {
         o.Automations.some((r) => r.Enabled && r.When === 'report' && r.ChangedFiles)
       )
         prompt +=
-          '\nFor a completed assignment, return JSON {Report:"result and verification",ChangedFiles:["paths actually changed during this assignment"]}. Use an empty list if no files changed. Use the Question format for questions.';
+          '\nFor a completed assignment, return JSON {Report:"result and verification",ChangedFiles:["paths actually changed during this assignment"]}. Include Outputs for operator deliverables. Use an empty list if no files changed. Use the Question format for questions.';
       let reply = flight?.reply;
       if (flight?.sent && reply === undefined) {
         if (a.Engine === 'Codex' && flight.thread && flight.turn && this.runner === runAgent)
@@ -1433,7 +1606,11 @@ export class Offices {
           : [];
         if (!last || last.Text !== report || last.From !== a.Name || last.TaskID !== j.TaskID)
           event(o, a.Name, to, report, j.TaskID);
+        const outputs = reportedOutputs(cwd, raw?.Outputs);
+        if (outputs.files.length) o.Inbox.at(-1)!.Outputs = outputs.files;
+        if (outputs.missing.length) event(o, 'Host', leadName, 'Reported output unavailable: ' + outputs.missing.join(', '), j.TaskID, [a.ID, o.Lead]);
         followup = review(o, 'Review the worker result.', j.TaskID, j.Depth + 1);
+        if (outputs.files.length) followup.Outputs = outputs.files;
         followup.RuleIDs = [...origin];
         this.fire(o, { ...signal, when: 'report' }, followup, origin);
       } else if (j.Kind === 'chat') {
@@ -1466,6 +1643,7 @@ export class Offices {
       this.finishAutomation(o, j, 'Review failed');
       signal.when = 'failure';
       signal.detail = err instanceof Error ? err.message : String(err);
+      if (!o.Failures?.[j.TaskID]?.paused) this.trackFailure(o, j, signal.detail, true);
       if (triage) {
         triage.State = 'open';
         return;
@@ -1587,7 +1765,10 @@ export class Offices {
         });
       }
     }
-    if (decision.Reply) event(o, a.Name, 'You', String(decision.Reply), taskID, participants);
+    if (decision.Reply || j.Outputs?.length) {
+      event(o, a.Name, 'You', String(decision.Reply || 'Files from the worker report.'), taskID, participants);
+      if (j.Outputs?.length) o.Inbox.at(-1)!.Outputs = j.Outputs;
+    }
     return true;
   }
 }

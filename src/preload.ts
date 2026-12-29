@@ -26,3 +26,9 @@ contextBridge.exposeInMainWorld('captainFolders', {
 });
 
 ipcRenderer.on('office:properties', () => document.dispatchEvent(new Event('captain-office-properties')));
+
+contextBridge.exposeInMainWorld('captainOutputs', {
+  webImage: (address: string) => ipcRenderer.invoke('output:web-image', address),
+  open: (officeId: string, fileId: string, message?: number, reference?: string) =>
+    ipcRenderer.invoke('output:open', officeId, fileId, message, reference),
+});

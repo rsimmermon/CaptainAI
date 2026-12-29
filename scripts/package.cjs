@@ -17,6 +17,7 @@ const resources = path.join(app, ...(mac ? ['Contents', 'Resources'] : ['resourc
 const payload = path.join(resources, 'app');
 fs.mkdirSync(payload, { recursive: true });
 for (const dir of ['dist', 'web']) fs.cpSync(dir, path.join(payload, dir), { recursive: true });
+fs.copyFileSync('scripts/git-receiver.cjs', path.join(resources, 'git-receiver.cjs'));
 fs.writeFileSync(
   path.join(payload, 'package.json'),
   JSON.stringify({

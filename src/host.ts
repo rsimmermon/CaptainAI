@@ -1,10 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createTLS } from 'node:https';
-import { readFileSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import { createReadStream, readFileSync, statSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { resolve, join } from 'node:path';
 import { discoverEngines } from './catalog';
+import { outputPath } from './outputs';
 import { Offices } from './office';
 import { launchPreview, type Runner } from './runner';
 import { fingerprint } from './sessions';
@@ -62,6 +64,37 @@ export async function startHost(options: HostOptions, runner?: Runner) {
     }
     return catalog;
   }
+  function findOutput(officeId: string, fileId: string, message?: number, reference?: string) {
+    const office = offices.list.find(o => o.ID === officeId);
+    if (!office) throw Error('Unknown office.');
+    if (reference !== undefined) {
+      const entry = office.Inbox[message!];
+      if (!entry || typeof reference !== 'string' || !reference || !entry.Text.includes(reference))
+        throw Error('Unknown file reference.');
+      let path = reference;
+      if (/^file:/i.test(path)) {
+        const url = new URL(path);
+        if (url.hostname) throw Error('Only local files can be opened.');
+        path = fileURLToPath(url);
+      } else if (/%[0-9a-f]{2}/i.test(path)) {
+        try { path = decodeURIComponent(path); } catch { /* Literal percent in a filename. */ }
+      }
+      const sender = office.Agents.find(a => a.Name === entry.From && entry.AgentIDs?.includes(a.ID));
+      const assignee = office.Agents.find(a => a.ID === office.Tasks.find(t => t.ID === entry.TaskID)?.Assignee);
+      const roots = [sender, assignee].filter(a => a?.Workspace === 'worktree' && a.WorkPath).map(a => a!.WorkPath!);
+      for (const root of new Set([...roots, office.Root])) {
+        try { return outputPath(root, path); } catch { /* Try the other workspace for this task. */ }
+      }
+      throw Error('File unavailable in this office or its assigned worktree.');
+    }
+    for (const entry of office.Inbox) {
+      const file = entry.Outputs?.find(f => f.id === fileId);
+      if (file) return outputPath(file.root, file.relativePath);
+      const upload = entry.Attachments?.find(f => f.id === fileId);
+      if (upload) return upload.path;
+    }
+    throw Error('Unknown output file.');
+  }
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
     const path = req.url?.split('?')[0] || '/';
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -88,8 +121,21 @@ export async function startHost(options: HostOptions, runner?: Runner) {
           return;
         }
         const token = req.headers.authorization?.replace(/^Bearer /, '') || '';
+        if (path === '/api/git-receiver' && req.method === 'POST') {
+          const abort = new AbortController();
+          res.once('close', () => abort.abort());
+          const v = await body(req);
+          const allow = await offices.receive(token, v.phase, v.updates, abort.signal);
+          if (!res.destroyed) res.end(JSON.stringify({ allow }));
+          return;
+        }
         if (token !== admin && !devices.has(token)) {
           res.writeHead(401).end('Open the pairing link from your desktop.');
+          return;
+        }
+        if (path === '/api/pair-receiver' && req.method === 'POST' && token === admin) {
+          const v = await body(req);
+          res.end(JSON.stringify({ token: offices.pairReceiver(v.OfficeID) }));
           return;
         }
         if (path === '/api/launch-preview' && req.method === 'POST') {
@@ -105,11 +151,28 @@ export async function startHost(options: HostOptions, runner?: Runner) {
           const previous = saved && office.Sessions?.[saved.ID + (worker ? '/work' : '/office')];
           const scope = fingerprint([agent.Engine,cwd,agent.Model,agent.Command,agent.Args,agent.Workspace]);
           const id = previous?.scope === scope ? previous.id : undefined;
-          res.end(JSON.stringify({ command: launchPreview(agent, cwd, worker, id) }));
+          res.end(JSON.stringify({ command: launchPreview(agent, cwd, worker, id, office.Guardrails?.native) }));
           return;
         }
         if (path === '/api/engines' && req.method === 'GET') {
           res.end(JSON.stringify(await getCatalog()));
+          return;
+        }
+        if (path.startsWith('/api/output/') && req.method === 'GET') {
+          const [, , , officeId, fileId] = path.split('/');
+          let file;
+          const params = new URLSearchParams(req.url?.split('?')[1]);
+          try { file = findOutput(officeId, fileId, Number(params.get('message')), params.get('path') ?? undefined); }
+          catch { res.writeHead(404).end('This output file is no longer available in its workspace.'); return; }
+          const size = statSync(file).size;
+          if (params.has('thumbnail') && size > 2 * 1024 * 1024) { res.writeHead(413).end(); return; }
+          res.setHeader('Content-Length', size);
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Content-Disposition', 'attachment');
+          const stream = createReadStream(file);
+          res.once('close', () => stream.destroy());
+          stream.on('error', () => res.destroy());
+          stream.pipe(res);
           return;
         }
         if (path.startsWith('/api/attachment/') && req.method === 'GET') {
@@ -228,6 +291,7 @@ export async function startHost(options: HostOptions, runner?: Runner) {
     ':' +
     bound.port;
   return {
+    findOutput,
     url: origin + '/#desktop=' + admin,
     shutdownActivity: () => offices.list.flatMap(office => {
       const counts: [number, string][] = [

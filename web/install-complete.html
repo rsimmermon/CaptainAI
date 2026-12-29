@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>CaptainAI Setup</title>
+  <style>
+    * { box-sizing: border-box; }
+    html { background: #f7f8f4; color: #193e35; font: 15px/1.45 "Segoe UI", system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
+    header { background: #173b33; color: #fff; padding: 22px 30px; display: flex; align-items: center; gap: 12px; }
+    header img { width: 44px; height: 44px; }
+    header strong { font-size: 23px; letter-spacing: -.7px; }
+    header span { color: #c6ed94; }
+    main { padding: 23px 30px 16px; flex: 1; }
+    h1 { display: flex; align-items: center; gap: 10px; font-size: 25px; line-height: 1.2; margin: 0; }
+    h1 svg { width: 25px; height: 25px; flex: none; }
+    p { margin: 8px 0 18px; color: #475d54; }
+    dl { margin: 0; border: 1px solid #d5dfd2; border-radius: 9px; background: #fff; }
+    dl div { display: grid; grid-template-columns: 112px minmax(0,1fr); gap: 9px; padding: 10px 13px; }
+    dl div + div { border-top: 1px solid #e3e8e0; }
+    dt { font-size: 13px; color: #52665c; }
+    dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+    #folder { font: 13px/1.5 Consolas, monospace; }
+    footer { padding: 2px 30px 23px; display: flex; justify-content: end; }
+    button { background: #193e35; color: white; border: 0; border-radius: 7px; min-width: 96px; padding: 9px 20px; font: 600 14px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+    button:hover { background: #295949; }
+    button:focus-visible { outline: 3px solid #81ac60; outline-offset: 3px; }
+  </style>
+  <script defer src="install-complete.js"></script>
+</head>
+<body>
+  <header><img src="icon-192.png" alt=""><strong>Captain<span>AI</span></strong></header>
+  <main>
+    <h1><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#c6ed94"/><path d="m6.8 12 3.5 3.5 6.8-7.1" fill="none" stroke="#193e35" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Installation complete</h1>
+    <p>You can open CaptainAI from the Windows Start menu.</p>
+    <dl>
+      <div><dt>Installed version</dt><dd id="version"></dd></div>
+      <div><dt>Install folder</dt><dd id="folder"></dd></div>
+    </dl>
+  </main>
+  <footer><button type="button" id="finish" autofocus>Finish</button></footer>
+</body>
+</html>

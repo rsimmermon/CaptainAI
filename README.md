@@ -71,6 +71,14 @@ For a host without a desktop, `npm run host` prints a private administrator link
 
 `npm test` compiles the TypeScript host and exercises pairing, office isolation, orchestrator protection, dispatch, context reporting, persistence and final board review using a deterministic runner. Set `CAPTAIN_TEST_CLI=1` to run that workflow through a real child process with a local fixture CLI. Both modes run without AI credentials.
 
+## Opening files and links
+
+In **Conversations** or an agent session, click the filename beneath a worker report or the orchestrator’s handoff. Workers report deliverable paths in the `Outputs` array alongside their `Report`. CaptainAI resolves these against the working folder for that assignment, including dedicated worktrees. The file remains in that workspace.
+
+Markdown opens in a reading dialog. On desktop, PDFs, spreadsheets, other supported documents, and local or uploaded images open in their associated OS application. Other outputs download. Paired browsers download files to the device. Local document and image paths in older messages also work when the file still exists in the office or the relevant agent worktree. For paths containing spaces, use backticks or a Markdown link with an angle-bracketed destination.
+
+Click a web address or Markdown web link to open it in the desktop’s default browser, or a new tab on a paired browser. On desktop, linked PNG, JPEG, GIF and WebP images open in the OS viewer using a temporary local copy.
+
 ## Office automations
 
 Every office starts with **Compact agent context** enabled. Open its **Edit** dialog to adjust the thresholds or fallback interval. At the end of a turn, the rule checks each Codex or Claude session against its own window. The defaults are 50% below 500,000 tokens and 30% at or above 500,000. Sessions without a token count use a 40-minute fallback, as do windows with a threshold set to zero. Compaction runs between turns and records the provider-confirmed outcome in run history. Claude accepts the action message as a focus instruction. Custom commands have no host-managed session to compact. Existing offices receive the rule once when the updated host opens them.
@@ -86,6 +94,28 @@ Intervals start one interval after enabling. Weekly schedules follow the selecte
 Event rules can watch operator prompt submission, successful turns (including questions), completed worker reports, failed turns, transitions to Done, or time spent Blocked. The changed-files condition uses paths the worker reports for that assignment. Conditions can also filter by agent, task status, existing task title, or pending questions. Open-task title checks are case-insensitive substrings. Pending-question checks use the linked task when present and otherwise the whole office.
 
 Choose a Conversations notification to avoid an additional model call, or send an instruction to the orchestrator with an optional preferred specialist. Matching worker-report instructions join the normal result review. The same rule cannot repeat within the resulting chain of automated handoffs. Each rule retains its latest 100 history entries.
+
+## Permissions and guardrails
+
+Open **Manage office → Properties → Permissions & guardrails**. Existing offices keep their provider defaults and unlimited turn budgets until you save a policy. The settings apply to manual and automated work.
+
+- **Worker permissions.** Codex can send untrusted command requests to **Needs You**. Claude can ask about Bash, Edit and Write. Restricted file mode requires Claude workers and removes shell access. An approval releases the displayed provider request once. The conversation records the decision separately from the outcome when the provider reports it.
+- **Run limits.** Set a repeated-failure threshold to pause affected tasks. Resume a paused task from the same dialog, or cancel the task from the board. Daily token limits apply to provider-reported usage and hold subsequent turns until midnight UTC or a limit change. An active turn can exceed its threshold. Missing provider usage is unmetered. Custom commands do not support native approval callbacks or token metering.
+- **Protected pushes.** Choose a receiver label, branch, and Allow, Ask, or Block. Enforcement requires hooks on the receiving repository. GitHub.com uses its own branch rulesets. Setting a branch name in CaptainAI does not change a GitHub repository.
+
+### Connect a self-managed Git receiver
+
+1. On the desktop, choose **Receiver setup → Issue receiver credential**. Save the displayed JSON to a private file on the Git server. Use an HTTPS host address reachable from that server, or a loopback address for a local receiver. Issuing a new credential invalidates the old one.
+2. Copy `scripts/git-receiver.cjs` to the Git server (packaged distributions include it in `resources`). Use Node.js 22.12 or later. Keep the helper, configuration, and receiver hooks under the receiver administrator’s control, outside agent-writable directories.
+3. In the bare repository’s executable `pre-receive` hook, run the command below with the incoming ref updates on standard input. Use absolute paths appropriate to your server.
+
+   ```sh
+   #!/bin/sh
+   exec /usr/bin/node /opt/captainai/git-receiver.cjs before /etc/captainai/receiver.json
+   ```
+
+   Install a `post-receive` hook with the same command and `after` in place of `before`. If the server already has hooks, integrate both checks using the same original stdin and preserve every existing pre-receive rejection. The post-receive call records the completed update.
+4. Test with a disposable branch first. For **Ask**, push the protected ref separately, inspect the old and new object IDs under **Needs You**, then approve or deny. A disconnected or unanswered request expires after two minutes. If the host is unreachable, the pre-receive hook rejects the push.
 
 ## Project guides
 

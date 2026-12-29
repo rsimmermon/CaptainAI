@@ -48,9 +48,14 @@ function connect(
     | undefined;
   let lastUsage = 0;
   let compactBoundary = false;
+  let approvals = new AbortController();
+  const requests = new Map<string, AbortController>();
+  const toolsUsed = new Map<string, string>();
+  const approved = new Set<string>();
   function close(err = Error('Claude session closed.')) {
     if (closed) return;
     closed = true;
+    approvals.abort();
     clearTimeout(timer);
     signal.removeEventListener('abort', shutdown);
     clients.delete(key);
@@ -80,6 +85,43 @@ function connect(
     } catch {
       return;
     }
+    if (ev.type === 'control_cancel_request') {
+      requests.get(ev.request_id)?.abort();
+      return;
+    }
+    if (ev.type === 'control_request') {
+      const pending = active;
+      const req = ev.request, id = ev.request_id;
+      if (typeof id !== 'string' || requests.has(id)) { close(Error('Invalid Claude approval request.')); return; }
+      const request = new AbortController();
+      requests.set(id, request);
+      const signal = AbortSignal.any([approvals.signal, request.signal]);
+      const detail = 'Allow Claude ' + req?.tool_name + ' once in ' + cwd + '?\n' + JSON.stringify(req?.input);
+      const ask = (pending.session.native === 'ask' || pending.session.native === 'files') &&
+        pending.worker && req?.subtype === 'can_use_tool' &&
+        ['Bash','Edit','Write'].includes(req.tool_name) && req.input && detail.length <= 16000;
+      void Promise.resolve(ask ? pending.session.approve?.(detail, signal) : false).then(allow => {
+        if (allow && !signal.aborted && active === pending) approved.add(req.tool_use_id);
+        if (!closed && active === pending && !signal.aborted) child.stdin.write(JSON.stringify({
+          type: 'control_response', response: { subtype: 'success', request_id: id, response: allow ?
+            { behavior: 'allow', updatedInput: req.input } : { behavior: 'deny', message: 'Permission declined.' } },
+        }) + '\n');
+      }).catch(() => close(Error('Claude permission request failed.'))).finally(() => requests.delete(id));
+      return;
+    }
+    if (ev.type === 'user' && Array.isArray(ev.message?.content)) {
+      for (const part of ev.message.content) {
+        const op = toolsUsed.get(part.tool_use_id);
+        if (part.type !== 'tool_result' || !op) continue;
+        toolsUsed.delete(part.tool_use_id);
+        if (approved.delete(part.tool_use_id)) active.activity('Approved tool ' +
+          (part.is_error ? 'failed' : 'completed') + ': ' + op.slice(0, 400));
+        if (active.session.toolResult?.(op, part.is_error === true)) {
+          close(Error('Paused after repeated tool failures.'));
+          return;
+        }
+      }
+    }
     if (ev.type === 'system' && ev.subtype === 'init' && ev.session_id) {
       if (
         (active.session.id && active.session.id !== ev.session_id) ||
@@ -106,10 +148,17 @@ function connect(
       if (active.worker)
         for (const part of ev.message?.content ?? []) {
           if (part.type === 'text') active.activity(part.text);
-          if (part.type === 'tool_use') active.activity('Using ' + part.name + '.');
+          if (part.type === 'tool_use') {
+            toolsUsed.set(part.id, part.name + ' ' + JSON.stringify(part.input));
+            active.activity('Using ' + part.name + '.');
+          }
         }
     }
     if (ev.type === 'result') {
+      approvals.abort();
+      const u = ev.usage;
+      if (u) active.session.meter?.((u.input_tokens || 0) + (u.output_tokens || 0) +
+        (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0));
       if (ev.is_error || (active.compact ? !compactBoundary : !ev.result?.trim())) {
         if (
           active.session.id &&
@@ -147,6 +196,9 @@ function connect(
       timer = setTimeout(() => close(Error('Claude turn timed out.')), 30 * 60_000);
       return new Promise<string>((resolve, reject) => {
         compactBoundary = false;
+        approvals = new AbortController();
+        toolsUsed.clear();
+        approved.clear();
         active = { ...callbacks, resolve, reject, session, worker };
         if (sessionId) session.record(sessionId);
         child.stdin.write(input);
