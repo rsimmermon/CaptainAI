@@ -1,3 +1,4 @@
+import { engineEnv } from './catalog';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { SessionTurn } from './sessions';
@@ -30,7 +31,7 @@ function connect(
     cwd,
     stdio: 'pipe',
     windowsHide: true,
-    env: { ...process.env, CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '0' },
+    env: { ...engineEnv(executable), CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '0' },
   });
   const pid = child.pid;
   if (pid) runningAgents.set(pid, name + ' · Claude');

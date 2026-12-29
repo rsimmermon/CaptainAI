@@ -1995,3 +1995,33 @@ test('worker outputs reach the operator and resolve only inside the recorded wor
   fs.unlinkSync(path.join(root,'review.md'));
   assert.equal((await fetch(endpoint+handoff.Outputs[0].id,{headers})).status,404);
 });
+
+test('desktop discovery runs NVM clients with their own Node runtime', { skip: process.platform === 'win32' }, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-nvm-'));
+  const original = { ...process.env };
+  const nvm = path.join(home, 'custom nvm');
+  Object.assign(process.env, { HOME: home, NVM_DIR: nvm, PATH: home });
+  t.after(() => {
+    delete process.env.NVM_DIR;
+    Object.assign(process.env, original);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  for (const version of ['v22.9.0', 'v22.10.0', 'v24.0.0']) {
+    const bin = path.join(nvm, 'versions/node', version, 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.symlinkSync(process.execPath, path.join(bin, 'node'));
+    fs.writeFileSync(path.join(bin, 'codex'), `#!/usr/bin/env node
+console.log(JSON.stringify({id:2,result:{data:[{model:'${version}',displayName:'Test'}]}}));
+`, { mode: 0o755 });
+  }
+  fs.mkdirSync(path.join(nvm, 'alias'));
+  fs.writeFileSync(path.join(nvm, 'alias/default'), '22\n');
+  const host = await startHost({ dir: path.join(home, 'host'), root: home, port: 0 });
+  t.after(() => host.close());
+  const [origin, token] = host.url.split('/#desktop=');
+  const response = await fetch(origin + '/api/engines', { headers: { Authorization: 'Bearer ' + token } });
+  assert.deepEqual(await response.json(), [{ engine: 'Codex', models: [{ id: 'v22.10.0', label: 'Test' }] }]);
+  assert.equal(process.env.PATH, home);
+  fs.writeFileSync(path.join(home, 'codex'), '#!/bin/sh\n', { mode: 0o755 });
+  assert.equal(require('../dist/catalog').launcher('Codex').executable, path.join(home, 'codex'));
+});

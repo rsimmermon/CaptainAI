@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import type { SessionTurn } from './sessions';
 import type { Agent } from './office';
 import type { Attachment } from './attachments';
-import { codexServerCommand } from './catalog';
+import { codexServerCommand, engineEnv } from './catalog';
 
 export const runningAgents = new Map<number, string>();
 const servers = new Map<string, CodexServer>();
@@ -62,6 +62,7 @@ class CodexServer {
     const cli = codexServerCommand();
     this.process = spawn(cli.executable, cli.args, {
       cwd,
+      env: engineEnv(cli.executable),
       windowsHide: true,
       stdio: 'pipe',
     });

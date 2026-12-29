@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Agent } from './office';
 import type { Attachment } from './attachments';
-import { launcher, localExecutable, codexServerCommand } from './catalog';
+import { launcher, localExecutable, codexServerCommand, engineEnv } from './catalog';
 import { codexContext } from './context';
 
 import { claudeTurn, claudeLaunchArgs } from './claude-session';
@@ -157,6 +157,7 @@ export const runAgent: Runner = (
     }
     const child = spawn(executable, args, {
       cwd: root,
+      env: agent.Engine === 'Custom' ? process.env : engineEnv(executable),
       windowsHide: true,
       stdio: 'pipe',
       shell: false,

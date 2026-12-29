@@ -1,5 +1,5 @@
-import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
-import { delimiter, extname, isAbsolute, join, resolve } from 'node:path';
+import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -45,9 +45,48 @@ export function localExecutable(name: string, root = process.cwd()): string | un
     }
   }
 }
+function nvmRoot() {
+  return process.env.NVM_DIR && isAbsolute(process.env.NVM_DIR)
+    ? resolve(process.env.NVM_DIR)
+    : join(homedir(), '.nvm');
+}
+
+function nvmExecutable(name: string) {
+  const root = nvmRoot();
+  const versions = join(root, 'versions', 'node');
+  let installed: string[];
+  try {
+    installed = readdirSync(versions)
+      .filter((v) => /^v\d+\.\d+\.\d+$/.test(v))
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  } catch {
+    return;
+  }
+  // Prefer a numeric default (including major or minor pins), then newest first.
+  try {
+    const pin = readFileSync(join(root, 'alias', 'default'), 'utf8').trim().replace(/^v/, '');
+    const matches = (v: string) => (v + '.').startsWith('v' + pin + '.');
+    installed.sort((a, b) => Number(matches(b)) - Number(matches(a)));
+  } catch {
+    // The default alias is optional.
+  }
+  for (const version of installed) {
+    const bin = join(versions, version, 'bin');
+    const cli = localExecutable(join(bin, name));
+    if (cli && localExecutable(join(bin, 'node'))) return cli;
+  }
+}
+
+// npm launchers use /usr/bin/env node. Keep the runtime local to this child.
+export function engineEnv(executable: string) {
+  const bin = dirname(executable);
+  if (windows || dirname(dirname(bin)) !== join(nvmRoot(), 'versions', 'node')) return process.env;
+  return { ...process.env, PATH: [bin, process.env.PATH].filter(Boolean).join(delimiter) };
+}
+
 export function launcher(engine: Engine): Launcher | undefined {
   const name = engine.toLowerCase();
-  const binary = localExecutable(name);
+  const binary = localExecutable(name) ?? (windows ? undefined : nvmExecutable(name));
   if (binary) return { executable: binary, args: [] };
   if (windows) {
     const node = localExecutable('node');
@@ -125,6 +164,7 @@ function probe(engine: Engine, cmd: Launcher): Promise<Model[] | undefined> {
         ];
     const child = spawn(cmd.executable, [...cmd.args, ...args], {
       cwd: homedir(),
+      env: engineEnv(cmd.executable),
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
     });
