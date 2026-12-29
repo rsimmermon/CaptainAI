@@ -60,6 +60,11 @@ export function launcher(engine: Engine): Launcher | undefined {
     }
   }
 }
+export function codexServerCommand() {
+  const cli = launcher('Codex');
+  if (!cli) throw Error('Codex is unavailable on this machine.');
+  return { executable: cli.executable, args: [...cli.args, 'app-server'] };
+}
 function models(rows: unknown, idKey: string, labelKey: string): Model[] {
   if (!Array.isArray(rows)) return [];
   const result = new Map<string, Model>();

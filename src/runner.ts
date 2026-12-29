@@ -4,8 +4,13 @@ import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Agent } from './office';
 import type { Attachment } from './attachments';
-import { launcher, localExecutable } from './catalog';
+import { launcher, localExecutable, codexServerCommand } from './catalog';
 import { codexContext } from './context';
+
+import { claudeTurn, claudeLaunchArgs } from './claude-session';
+import type { SessionTurn } from './sessions';
+import { codexTurn, runningAgents } from './codex-server';
+export { runningAgents } from './codex-server';
 
 export type Runner = (
   agent: Agent,
@@ -16,15 +21,20 @@ export type Runner = (
   signal: AbortSignal,
   activity: (message: string) => void,
   files?: Attachment[],
+  session?: SessionTurn,
 ) => Promise<string>;
 
+type LaunchSettings = Pick<Agent, 'Engine' | 'Model' | 'Effort' | 'Command' | 'Args'>;
+
 export function commandFor(
-  a: Agent,
+  a: LaunchSettings,
   root: string,
   prompt: string,
   worker: boolean,
   files: Attachment[] = [],
+  sessionMode = false,
 ) {
+  if (sessionMode && a.Engine === 'Codex') return codexServerCommand();
   let executable: string, args: string[];
   if (a.Engine === 'Claude') {
     executable = 'claude';
@@ -42,6 +52,7 @@ export function commandFor(
     if (files.some((f) => f.image)) args.push('--input-format', 'stream-json');
     if (a.Model) args.push('--model', a.Model);
     if (a.Effort) args.push('--effort', a.Effort);
+    if (sessionMode && !args.includes('--input-format')) args.push('--input-format', 'stream-json');
   } else if (a.Engine === 'Codex') {
     executable = 'codex';
     args = [
@@ -70,6 +81,18 @@ export function commandFor(
   return { executable, args };
 }
 
+export function launchPreview(agent: LaunchSettings, cwd: string, worker: boolean, sessionID?: string) {
+  const cmd = commandFor(agent, cwd, '{prompt}', worker, [], true);
+  const args = agent.Engine === 'Claude' ? claudeLaunchArgs(cmd.args, sessionID) : cmd.args;
+  const windows = process.platform === 'win32';
+  function quote(value: string) {
+    if (/^[a-zA-Z0-9_./:\\=-]+$/.test(value)) return value;
+    return "'" + value.replaceAll("'", windows ? "''" : "'\\''") + "'";
+  }
+  const executable = quote(cmd.executable);
+  return (windows && executable.startsWith("'") ? '& ' : '') + [executable, ...args.map(quote)].join(' ');
+}
+
 export const runAgent: Runner = (
   agent,
   root,
@@ -79,16 +102,22 @@ export const runAgent: Runner = (
   signal,
   activity,
   files = [],
+  session,
 ) =>
   new Promise((resolve, reject) => {
     if (files.length)
       prompt +=
         '\n\nAttachments:\n' +
         files.map((f) => JSON.stringify(f.name) + ' at ' + JSON.stringify(f.path)).join('\n');
-    const { executable, args } = commandFor(agent, root, prompt, worker, files);
+    if (agent.Engine === 'Codex' && session) {
+      resolve(codexTurn(agent, root, prompt, worker, session, files, signal, activity, onUsage));
+      return;
+    }
+    const { executable, args } = commandFor(agent, root, prompt, worker, files, Boolean(session));
+
     const images = files.filter((f) => f.image);
     const input =
-      agent.Engine === 'Claude' && images.length
+      agent.Engine === 'Claude' && (images.length || session)
         ? JSON.stringify({
             type: 'user',
             message: {
@@ -107,6 +136,15 @@ export const runAgent: Runner = (
             },
           }) + '\n'
         : prompt;
+    if (agent.Engine === 'Claude' && session) {
+      resolve(
+        claudeTurn(agent.Name, executable, args, root, session, input, worker, signal, {
+          usage: onUsage,
+          activity,
+        }),
+      );
+      return;
+    }
     const child = spawn(executable, args, {
       cwd: root,
       windowsHide: true,
@@ -114,6 +152,11 @@ export const runAgent: Runner = (
       shell: false,
       signal,
     });
+    const pid = child.pid;
+    if (pid !== undefined) {
+      runningAgents.set(pid, agent.Name + ' · ' + agent.Engine);
+      child.once('exit', () => runningAgents.delete(pid));
+    }
     const timeout = setTimeout(() => child.kill(), 30 * 60_000);
     let thread = '';
     const started = new Date();

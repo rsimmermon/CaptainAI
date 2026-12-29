@@ -8,9 +8,9 @@ const paths = {
   Home: 'M3 10 12 3l9 7v10h-6v-7H9v7H3z',
   Tasks: 'M3 4h18v16H3z M9 4v16 M15 4v16',
   Conversations: 'M3 14l3-9h12l3 9v5H3z M3 14h5l2 3h4l2-3h5',
+  Automations: 'M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9 M12 7v5l4 2',
   Agents:
     'M16 21v-2a5 5 0 0 0-10 0v2 M15 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M17 5q6 3 1 7 M18 15q4 1 4 5',
-  Automations: 'M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9 M12 7v5l4 2',
 };
 const icon = (key) =>
   '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="' + paths[key] + '"/></svg>';
@@ -67,10 +67,6 @@ function update(list) {
   offices = list;
   office = list.find((o) => o.ID === localStorage.getItem('captain-office')) || list[0];
   for (const k of ['Tasks', 'Queue', 'Inbox', 'Questions']) office[k] ??= [];
-  $('#offices').innerHTML =
-    list.map((o) => '<option value="' + esc(o.ID) + '">' + esc(o.Name) + '</option>').join('') +
-    '<option value="+">+ New office</option>';
-  $('#offices').value = office.ID;
   $('#connection').textContent = 'Host connected';
   $('#crumb').textContent = office.Name;
   const next =
@@ -178,10 +174,30 @@ function select(name, label, options, value) {
     '</select></label>'
   );
 }
-$('#offices').onchange = (e) => {
-  const key = e.target.value;
+function openOfficeMenu() {
+  if (!office) return;
+  dialog('Offices', '<div class="office-menu-list">' + offices.map(o =>
+    '<button type="button" class="outline" data-office-option="' + esc(o.ID) + '">' + esc(o.Name) + '</button>'
+  ).join('') + '<button type="button" data-office-option="+">+ New office</button>' +
+    '<button type="button" data-office-option="properties">Office properties…</button></div>', 'Done', () => {});
+}
+function chooseOffice(key) {
+  if (key === 'properties') {
+    const lead = office.Agents.find(a => a.ID === office.Lead);
+    dialog('Office properties',
+      '<dl class="office-properties"><dt>Office</dt><dd>' + esc(office.Name) +
+      '</dd><dt>Repository folder</dt><dd>' + esc(office.Root) +
+      '</dd><dt>Connection</dt><dd>' + esc($('#connection').textContent) +
+      '</dd><dt>Orchestrator</dt><dd>' + esc(lead.Name) + '</dd></dl>' +
+      '<button type="button" class="outline" id="office-lead-settings">Orchestrator settings</button>',
+      'Done', () => {});
+    $('#office-lead-settings').onclick = () => {
+      $('#dialog').close();
+      editAgent(lead);
+    };
+    return;
+  }
   if (key === '+') {
-    e.target.value = office.ID;
     dialog(
       'Open a new office',
       field('Name', 'Office name', '', true) +
@@ -194,7 +210,11 @@ $('#offices').onchange = (e) => {
   localStorage.setItem('captain-office', key);
   page = 'Home';
   update(offices);
-};
+}
+document.addEventListener('captain-office-properties', () => {
+  if (!office || $('#dialog').open) return;
+  chooseOffice('properties');
+});
 $('#pair').onclick = async () => {
   try {
     const res = await fetch('/api/pair', {
@@ -235,6 +255,9 @@ $('#pair').onclick = async () => {
   }
 };
 const nameOf = (id) => office.Agents.find((a) => a.ID === id)?.Name || 'Unassigned';
+function toolbar(sub, action = '') {
+  return '<div class="title"><div class="sub">' + esc(sub) + '</div>' + action + '</div>';
+}
 function title(name, sub, action = '') {
   return (
     '<div class="title"><div><h1>' +
@@ -265,7 +288,7 @@ function tasksFor(a) {
 let needsView = false;
 function pendingQuestions(agent) {
   return (office.Questions || []).filter(
-    (q) => q.State === 'open' && (!agent || q.AgentID === agent.ID),
+    (q) => q.State === 'open' && (!agent || (q.SubjectAgentID || q.AgentID) === agent.ID),
   );
 }
 function questionList(open) {
@@ -304,11 +327,11 @@ function agentStatus(a) {
         ),
     )
   )
-    return 'Needs You';
+    return 'Awaiting input';
   if (office.Queue.some((j) => j.AgentID === a.ID)) return 'Queued';
   if (a.LastError) return 'Failed';
   if (tasks.some((t) => t.Status === 'Blocked')) return 'Blocked';
-  if (a.LastTurnEndedAt && Date.now() - a.LastTurnEndedAt >= 15 * 60_000) return 'Sleeping';
+  if (a.SessionState === 'sleeping' || (!a.SessionState && a.LastTurnEndedAt && Date.now() - a.LastTurnEndedAt >= 15 * 60_000)) return 'Sleeping';
   return 'Idle';
 }
 function badge(a) {
@@ -476,7 +499,7 @@ function rosterRow(a, compact) {
       : '') +
     '<div class="roster-actions"><button data-edit="' +
     id +
-    '">Edit</button>' +
+    '">' + (lead ? 'Orchestrator settings' : 'Edit') + '</button>' +
     (lead ? '' : '<button data-delete="' + id + '">Delete</button>') +
     '<button class="outline" data-session="' +
     id +
@@ -490,6 +513,17 @@ function expandedRoster() {
 }
 function paintNavigation() {
   const open = expandedRoster();
+  const roster =
+    '<section id="agent-tree" ' +
+    (open ? '' : 'hidden') +
+    '>' +
+    (open
+      ? rosterSearch('rail') +
+        '<div class="rail-list">' +
+        office.Agents.map((a) => rosterRow(a, true)).join('') +
+        '</div><p class="roster-empty" hidden>No matching agents</p>'
+      : '') +
+    '</section>';
   const links = Object.keys(paths)
     .map((k) => {
       const active = k === page || (page === 'Session' && k === 'Agents');
@@ -503,7 +537,7 @@ function paintNavigation() {
         k +
         '</button>';
       return k === 'Agents'
-        ? '<div class="agents-branch">' +
+        ? '<div class="agents-nav-group"><div class="agents-branch">' +
             link +
             '<button id="toggle-roster" aria-controls="agent-tree" aria-expanded="' +
             open +
@@ -511,23 +545,13 @@ function paintNavigation() {
             (open ? 'Collapse' : 'Expand') +
             ' agent list">' +
             '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>' +
-            '</button></div>'
+            '</button></div>' + roster + '</div>'
         : link;
     })
     .join('');
   const oldTop = $('#agent-tree .rail-list')?.scrollTop || 0;
-  $('#nav').innerHTML =
-    links +
-    '<section id="agent-tree" ' +
-    (open ? '' : 'hidden') +
-    '>' +
-    (open
-      ? rosterSearch('rail') +
-        '<div class="rail-list">' +
-        office.Agents.map((a) => rosterRow(a, true)).join('') +
-        '</div><p class="roster-empty" hidden>No matching agents</p>'
-      : '') +
-    '</section>';
+  $('#nav').innerHTML = links;
+
   document.body.classList.toggle('tree-open', open);
   if (open) {
     bindSearch('rail', $('#agent-tree'));
@@ -932,6 +956,9 @@ function render() {
     : null;
   const dividerFocused = document.activeElement?.id === 'home-divider';
   if (page === 'Session' && !office.Agents.some((a) => a.ID === sessionID)) page = 'Agents';
+  for (const pane of document.querySelectorAll('[data-board-scroll]')) {
+    scrollPositions.set(pane.dataset.boardScroll, pane.classList.contains('board') ? pane.scrollLeft : pane.scrollTop);
+  }
   const oldScroll = $('.session-scroll');
   if (oldScroll)
     scrollPositions.set(
@@ -957,8 +984,7 @@ function render() {
       (e) => e.To === 'You' && e.AgentIDs?.includes(office.Lead),
     );
     html =
-      title('Office home', office.Root) +
-      '<div class="home-panes"><div class="floor" id="home-floor"><div class="floorhead"><span class="avatar">⌗</span>Office floor<span class="micro">PLAN VIEW</span></div><div class="surface" aria-label="Empty office simulation"><div class="bounds"><i></i><i></i><i></i><i></i></div></div><div class="floorfoot"><span class="micro">' +
+      '<div class="home-panes"><div class="floor" id="home-floor"><div class="floorhead"><span class="avatar">⌗</span><strong class="floor-name">' + esc(office.Name) + '</strong><span class="micro">PLAN VIEW</span></div><div class="surface" aria-label="Empty office simulation"><div class="bounds"><i></i><i></i><i></i><i></i></div></div><div class="floorfoot"><span class="micro">' +
       office.Agents.length +
       ' AGENT' +
       (office.Agents.length === 1 ? '' : 'S') +
@@ -977,12 +1003,11 @@ function render() {
       '</section></div>';
   } else if (page === 'Tasks') {
     html =
-      title(
-        'Task board',
+      toolbar(
         office.Tasks.length + ' tasks in this office',
         '<button class="primary" id="addTask">+ New task</button>',
       ) +
-      '<div class="board">' +
+      '<div class="board" data-board-scroll="' + esc(office.ID) + '/board">' +
       stages
         .map((s, i) => {
           const items = office.Tasks.filter((t) => t.Status === s);
@@ -993,7 +1018,7 @@ function render() {
             s +
             '<span>' +
             items.length +
-            '</span></h2>' +
+            '</span></h2><div class="column-cards" data-board-scroll="' + esc(office.ID) + '/board/' + s + '">' +
             items
               .map(
                 (t) =>
@@ -1008,7 +1033,7 @@ function render() {
                   questionList(pendingQuestions().filter((q) => q.TaskID === t.ID)),
               )
               .join('') +
-            '</section>'
+            '</div></section>'
           );
         })
         .join('') +
@@ -1017,7 +1042,7 @@ function render() {
     html = automationPage();
   } else if (page === 'Conversations') {
     html =
-      title('Conversations', 'Office conversations in chronological order') +
+      toolbar('Office conversations in chronological order') +
       '<section class="session">' +
       '<div class="question-tabs" role="group" aria-label="Conversation filters">' +
       inboxFilter('all') +
@@ -1045,9 +1070,8 @@ function render() {
       '</section>';
   } else {
     html =
-      title(
-        'Agents',
-        office.Agents.length + ' in this office',
+      toolbar(
+        office.Agents.length + ' agents in this office',
         '<button class="primary" id="addAgent">+ New agent</button>',
       ) +
       '<section id="agent-roster">' +
@@ -1094,6 +1118,11 @@ function render() {
     if (sourceMessages.has(office.ID + '/' + i)) node.textContent = text;
     else Transcript.appendMessageText(node, text, true);
   });
+  for (const pane of document.querySelectorAll('[data-board-scroll]')) {
+    const offset = scrollPositions.get(pane.dataset.boardScroll) || 0;
+    if (pane.classList.contains('board')) pane.scrollLeft = offset;
+    else pane.scrollTop = offset;
+  }
   const scroll = $('.session-scroll');
   if (scroll) {
     const y = scrollPositions.get(scroll.dataset.scroll);
@@ -1261,7 +1290,7 @@ function agentProfile(a) {
     '<div><b>Workspace</b><p>' +
     (a.Workspace === 'worktree'
       ? 'Dedicated Git worktree' +
-        (a.WorkPath ? ' · ' + esc(a.WorkPath) : ' · created on first run')
+        (a.WorkPath ? ' · ' + esc(a.WorkPath) : ' · will be set up on next run')
       : 'Shared office folder') +
     '</p></div>' +
     (a.Role ? '<strong>' + esc(a.Role) + '</strong>' : '') +
@@ -1270,11 +1299,26 @@ function agentProfile(a) {
     '</div>'
   );
 }
+const portraitLabels = [
+  'Dark updo and cream blouse', 'Round glasses and navy jacket', 'Braids and gold hoops', 'Silver hair and beard',
+  'Dark curls and blue shirt', 'Silver bob and dark glasses', 'Black bob and white blouse', 'Round glasses and beard',
+  'Dark hair and plum scarf', 'Brown curls and grey jacket', 'Red curls and cream sweater', 'Grey hair and dark blazer',
+  'Silver updo and hoop earrings', 'Short curls and purple shirt', 'Short curls and dark jacket', 'Long hair and gold glasses',
+];
+function avatarPicker(current) {
+  const available = portraitLabels.map((_, i) => i).filter(i => !office.Agents.some(a => a.Avatar === i));
+  const selected = current ?? (available.length ? available[Math.floor(Math.random() * available.length)] : Math.floor(Math.random() * portraitLabels.length));
+  return '<fieldset class="avatar-picker"><legend>Avatar</legend><div class="portrait-options">' +
+    portraitLabels.map((label, i) => '<label title="' + label + '"><input type="radio" name="Avatar" aria-label="' +
+      label + '" value="' + i + '"' + (i === selected ? ' checked' : '') + '>' + portrait({Avatar:i}) + '</label>').join('') +
+    '</div></fieldset>';
+}
 async function editAgent(a = { Effort: 'medium' }) {
   const id = office.ID,
     rev = office.Revision;
+  const lead = Boolean(a.ID && a.ID === office.Lead);
   dialog(
-    a.ID ? 'Edit agent' : 'New agent',
+    lead ? 'Orchestrator settings' : a.ID ? 'Edit agent' : 'New agent',
     '<p id="discovering" role="status">Checking engines on the office host…</p>',
     'Save agent',
     () => {
@@ -1291,9 +1335,13 @@ async function editAgent(a = { Effort: 'medium' }) {
     const missing = a.ID && !available.some(([key]) => key === a.Engine);
     if (missing) available.unshift(['', 'Choose an installed engine']);
     $('#fields').innerHTML =
-      (a.ID ? portrait(a) : '') +
+      '<div class="agent-fields">' + avatarPicker(a.Avatar) +
       field('Name', 'Name', a.Name, true) +
-      select(
+      (lead ? field('Role', 'Role title', a.Role ?? 'Orchestrator') :
+        select('Role', 'Role template', [['', 'Custom role'], ...Object.keys(roleTemplates).map(k => [k,k])], a.Role || '')) +
+      area('Description', 'Role description', a.Description) +
+      area('Goals', 'Goals', a.Goals) +
+      '<div>' + select(
         'Workspace',
         'Working folder',
         [
@@ -1301,24 +1349,16 @@ async function editAgent(a = { Effort: 'medium' }) {
           ['worktree', 'Dedicated Git worktree'],
         ],
         a.Workspace || 'shared',
-      ) +
-      '<p class="sub">A dedicated worktree starts from the office HEAD on the first run. Later runs reuse its folder and branch.</p>' +
-      select(
-        'Role',
-        'Role template',
-        [['', 'Custom role'], ...Object.keys(roleTemplates).map((k) => [k, k])],
-        a.Role || '',
-      ) +
-      area('Description', 'Description', a.Description) +
-      area('Goals', 'Goals', a.Goals) +
+      ) + '<small>A dedicated worktree starts at office HEAD and keeps its branch between runs.</small></div>' +
       select('Engine', 'AI engine', available, missing ? '' : a.Engine) +
       '<div id="model-picker"></div>' +
       field('Effort', 'Reasoning effort', a.Effort) +
       '<div id="custom">' +
       field('Command', 'Executable name or path on the host', a.Command) +
       area('Args', 'Arguments (one per line)', (a.Args || []).join('\n')) +
-      '<p class="sub">Available placeholders: {model}, {effort}, {root}, {prompt}. The CLI also receives the prompt on stdin.</p></div>';
-    $('[name=Role]').onchange = (e) => {
+      '<p class="sub">Available placeholders: {model}, {effort}, {root}, {prompt}. The CLI also receives the prompt on stdin.</p></div>' +
+      '<div class="launch-preview"><b>Startup command</b><pre><code id="launch-command"></code></pre><small id="launch-note"></small></div></div>';
+    if (!lead) $('[name=Role]').onchange = (e) => {
       const preset = roleTemplates[e.target.value];
       if (preset) {
         $('[name=Description]').value = preset.description;
@@ -1326,6 +1366,38 @@ async function editAgent(a = { Effort: 'medium' }) {
       }
     };
     const engine = $('[name=Engine]');
+    const code = $('#launch-command');
+    const note = $('#launch-note');
+    let previewTimer, previewVersion = 0;
+    function preview() {
+      const version = ++previewVersion;
+      clearTimeout(previewTimer);
+      const values = Object.fromEntries(new FormData($('#form')));
+      note.textContent = values.Engine === 'Codex' ? 'Model and reasoning effort are sent when the turn starts.' :
+        values.Engine === 'Claude' ? 'Shown for a launch without attachments. A warm session reuses its running process.' :
+        'Task-specific values are filled in at launch.';
+      if (!values.Engine || (values.Engine === 'Custom' && !values.Command.trim())) {
+        code.textContent = values.Engine ? 'Enter an executable to preview its command.' : 'Choose an engine.';
+        return;
+      }
+      code.textContent = 'Loading…';
+      previewTimer = setTimeout(async () => {
+        if (!code.isConnected) return;
+        try {
+          const result = await api({OfficeID:id, ID:a.ID, Engine:values.Engine, Workspace:values.Workspace,
+            Model:values.Model, Effort:values.Effort, Command:values.Command, Args:values.Args.split('\n').filter(Boolean)},
+            '/api/launch-preview');
+          if (version === previewVersion) code.textContent = result.command;
+        } catch (err) {
+          if (version === previewVersion) code.textContent = err.message;
+        }
+      }, 120);
+    }
+    const previewInput = e => {
+      if (['Engine','Workspace','Model','Effort','Command','Args'].includes(e.target.name)) preview();
+    };
+    code.closest('.agent-fields').addEventListener('input', previewInput);
+    code.closest('.agent-fields').addEventListener('change', previewInput);
     const toggle = () => {
       const custom = engine.value === 'Custom';
       $('#custom').hidden = !custom;
@@ -1350,12 +1422,13 @@ async function editAgent(a = { Effort: 'medium' }) {
     };
     engine.onchange = toggle;
     toggle();
+    preview();
     modalAction = (v) =>
       change({
         Action: 'agent',
         OfficeID: id,
         Revision: rev,
-        Agent: { ...v, ID: a.ID || '', Args: v.Args.split('\n').filter(Boolean) },
+        Agent: { ...v, Avatar: Number(v.Avatar), ID: a.ID || '', Args: v.Args.split('\n').filter(Boolean) },
       });
   } catch (err) {
     if (loading.isConnected)
@@ -1365,6 +1438,11 @@ async function editAgent(a = { Effort: 'medium' }) {
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('button');
   if (!btn) return;
+  if (btn.id === 'office-menu') return openOfficeMenu();
+  if (btn.dataset.officeOption) {
+    $('#dialog').close();
+    return chooseOffice(btn.dataset.officeOption);
+  }
   if (
     btn.id === 'new-rule' ||
     btn.dataset.ruleEdit ||

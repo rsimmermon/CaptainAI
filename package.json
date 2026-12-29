@@ -10,11 +10,13 @@
     "start": "npm run build && electron .",
     "host": "npm run build && node dist/host.js",
     "test": "npm run build && node tests/office.test.cjs",
-    "package": "npm run build && node scripts/package.cjs"
+    "package": "npm run build && node scripts/package.cjs",
+    "installer:win": "npm run build && node scripts/windows-installer.cjs"
   },
   "devDependencies": {
     "@types/node": "22.20.1",
     "electron": "44.0.0",
+    "electron-winstaller": "5.4.4",
     "resedit": "2.0.3",
     "typescript": "5.9.3"
   },

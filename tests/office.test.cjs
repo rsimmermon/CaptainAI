@@ -518,7 +518,7 @@ test('agent cards and navigation share status and measured context percentages',
   });
   for (const compact of [true, false]) {
     const row = ctx.rosterRow(a, compact);
-    assert.match(row, /Needs You/);
+    assert.match(row, /Awaiting input/);
     assert.match(row, /aria-valuenow="7"/);
     assert.match(row, /Verify the guide/);
     assert.doesNotMatch(row, /258,400/);
@@ -934,12 +934,20 @@ test('agent workspace mode and portrait persist through edits and restarts', (t)
   const builder = office.Agents[1],
     portrait = builder.Avatar;
   assert.notEqual(portrait, office.Agents[0].Avatar);
-  edit({ ...builder, Name: 'Renamed' });
+  assert.throws(() => edit({ ...builder, Avatar:16 }), /avatar/);
+  const chosen = (portrait + 1) % 16;
+  edit({ ...builder, Name: 'Renamed', Avatar:chosen });
+  edit({ ...office.Agents[0], Avatar:0, Description:'Review release evidence', Goals:'Verify release readiness' });
+  edit({ Engine:'Codex', Name:'Designer', Avatar:15 });
   host.stop();
   const reopened = new Offices(dir, dir);
   const stored = reopened.list[0].Agents[1];
   assert.equal(stored.Workspace, 'worktree');
-  assert.equal(stored.Avatar, portrait);
+  assert.equal(stored.Avatar, chosen);
+  assert.equal(reopened.list[0].Agents[0].Avatar, 0);
+  assert.equal(reopened.list[0].Agents[0].Description, 'Review release evidence');
+  assert.equal(reopened.list[0].Agents[0].Goals, 'Verify release readiness');
+  assert.equal(reopened.list[0].Agents[2].Avatar, 15);
   assert.equal(reopened.list[0].Agents[0].Workspace, 'shared');
   reopened.stop();
 });
@@ -1130,4 +1138,140 @@ test('paired phone can preview, save, pause and delete a rule in one office', as
   await edit({ Action: 'deleteRule', ID: id });
   assert.deepEqual(o.Automations, []);
   assert.match(await (await fetch(url.origin + '/automations.js')).text(), /function ruleEditor/);
+});
+
+test('process details preserve agent ancestry and exclude the scanner and unrelated processes', () => {
+  const { processTree } = require('../dist/process-tree');
+  const rows = [
+    { pid: 10, parent: 1, name: 'captain' },
+    { pid: 11, parent: 10, name: 'node' },
+    { pid: 12, parent: 11, name: 'git' },
+    { pid: 13, parent: 10, name: 'powershell' },
+    { pid: 14, parent: 13, name: 'helper' },
+    { pid: 15, parent: 1, name: 'unrelated' },
+  ];
+  const labels = new Map([[10, 'CaptainAI'], [16, 'Office renderer']]);
+  const tree = processTree(10, rows, labels, new Map([[11, 'Matt · Codex']]), 13);
+  assert.deepEqual(tree.children.map(child => child.pid), [11, 16]);
+  assert.equal(tree.children[0].owner, 'Matt · Codex');
+  assert.deepEqual(tree.children[0].children.map(child => child.pid), [12]);
+});
+
+test('handoff limit asks for direction on the assigned task and resumes through the orchestrator', async t => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-handoff-'));
+  let task;
+  const runner = async (_a, _cwd, prompt) => prompt.includes('Resume from these checkpoints')
+    ? JSON.stringify({ Task: { ...task, Status: 'Done' }, Reply: 'Closed as requested.' })
+    : JSON.stringify({ Task: task, Dispatch: true });
+  let host = new Offices(dir, dir, runner);
+  t.after(() => host.stop());
+  let office = host.list[0];
+  host.change({ Action:'agent', OfficeID:office.ID, Revision:office.Revision, Agent:{Name:'Matt', Engine:'Codex'} });
+  task = {ID:'simulation', Title:'Review the simulation', Brief:'QA', Status:'In-Progress', Assignee:office.Agents[1].ID};
+  office.Tasks.push(task);
+  office.Queue.push({Kind:'review', Depth:8, AgentID:office.Lead, TaskID:task.ID, Brief:'Review'});
+  async function idle() {
+    for (let i=0;i<100 && (office.Queue.length || office.Running);i++) await new Promise(r=>setTimeout(r,5));
+    assert.equal(office.Running,null);
+    assert.equal(office.Queue.length,0);
+  }
+  await idle();
+  assert.equal(office.Tasks[0].Status, 'Needs-Input');
+  assert.equal(office.Questions[0].SubjectAgentID, task.Assignee);
+  assert.equal(office.Questions[0].Source.Depth, 0);
+  // Recreate the persisted record written by earlier releases.
+  host.stop();
+  office.Questions = [];
+  office.Inbox.at(-1).Text = 'Handoff limit reached. Send a message to continue.';
+  delete office.Inbox.at(-1).QuestionID;
+  fs.writeFileSync(path.join(dir,'offices.json'), JSON.stringify([office]));
+  for (let i=0;i<2;i++) {
+    host = new Offices(dir,dir,runner);
+    office = host.list[0];
+    assert.equal(office.Questions.length,1);
+    if (i===0) host.stop();
+  }
+  const q=office.Questions[0];
+  assert.equal(q.Source.AgentID, office.Lead);
+  host.change({Action:'answer',OfficeID:office.ID,ID:q.ID,Answers:[{id:'next', choices:[], text:'Close the simulation.'}]});
+  await idle();
+  assert.equal(q.Delivery,'delivered');
+  assert.equal(office.Tasks[0].Status,'Done');
+});
+
+test('resumed office reviews use acknowledged deltas and retain the exact agent session after restart', async t => {
+  const {Offices}=require('../dist/office');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'captain-delta-'));
+  const calls=[];
+  const runner=async (agent,cwd,prompt,worker,usage,signal,activity,files,session)=>{
+    calls.push({session:session.id, snapshot:JSON.parse(prompt.slice(prompt.indexOf('\n{')+1))});
+    session.record('owned-session','turn-'+calls.length);
+    return '{"Reply":"Recorded."}';
+  };
+  let host=new Offices(dir,dir,runner);
+  t.after(()=>host.stop());
+  async function send(text) {
+    const o=host.list[0];
+    host.change({Action:'message',Text:text,OfficeID:o.ID,Revision:o.Revision});
+    for(let n=0;n<100 && (o.Running||o.Queue.length);n++) await new Promise(r=>setTimeout(r,5));
+    assert.equal(o.Running,null);
+    assert.equal(o.Queue.length,0);
+  }
+  await send('first-message');
+  assert.equal(calls[0].session,undefined);
+  assert.equal(calls[0].snapshot.agents.length,1);
+  host.stop();
+  host=new Offices(dir,dir,runner);
+  await send('second-message');
+  assert.equal(calls[1].session,'owned-session');
+  assert(!calls[1].snapshot.inbox.some(m=>m.Text==='first-message'));
+  assert(calls[1].snapshot.inbox.some(m=>m.Text==='second-message'));
+  assert.deepEqual(calls[1].snapshot.agents,[]);
+  assert.deepEqual(calls[1].snapshot.board,[]);
+  assert.equal(host.view()[0].Sessions,undefined);
+});
+
+test('restart applies a recorded result once, resumes unsent work, and asks about uncertain work', async t => {
+  const {Offices}=require('../dist/office');
+  for(const state of ['recorded','unsent','uncertain']) {
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),'captain-recovery-'));
+    let executions=0, reconciliations=0;
+    const runner=async(a,cwd,prompt,worker)=>{
+      if(prompt.startsWith('Reconcile an interrupted run')) {
+        reconciliations++;
+        const evidence=JSON.parse(prompt.slice(prompt.indexOf('\n{')+1)).history;
+        assert.deepEqual(evidence.map(m=>m.Text),['Partial output from this run']);
+        return '{"Escalate":true}';
+      }
+      if(worker) {executions++; return 'completed fixture';}
+      return '{"Reply":"Reviewed."}';
+    };
+    let host=new Offices(dir,dir,runner);
+    let o=host.list[0];
+    host.stop();
+    const task={ID:'work',Title:'Simulate external action',Brief:'Single execution',Status:'In-Progress',Assignee:o.Lead};
+    o.Tasks.push(task);
+    if(state==='uncertain') {
+      for(const [run,text] of [['older','Completed previous assignment'],['run','Partial output from this run']])
+        o.Inbox.push({From:'Worker',To:'Orchestrator',TaskID:task.ID,RunID:run,Text:text,Time:new Date().toISOString()});
+    }
+    o.Running={Kind:'work',RunID:'run',AgentID:o.Lead,Brief:task.Brief,TaskID:task.ID,Depth:1};
+    o.Flight={run:'run',board:'',sent:state!=='unsent',...(state==='recorded'?{reply:'completed fixture'}:{})};
+    fs.writeFileSync(path.join(dir,'offices.json'),JSON.stringify([o]));
+    for(let pass=0;pass<2;pass++){
+      host=new Offices(dir,dir,runner);
+      o=host.list[0];
+      for(let n=0;n<100 && (o.Running||o.Queue.length);n++) await new Promise(r=>setTimeout(r,5));
+      host.stop();
+      assert.equal(o.Running,null);
+      assert.equal(o.Queue.length,0);
+      assert.equal(o.Flight,undefined);
+      assert.equal(executions,state==='unsent'?1:0);
+      assert.equal(reconciliations,state==='uncertain'?1:0);
+      assert.equal(o.Inbox.filter(m=>m.Text==='completed fixture').length,state==='uncertain'?0:1);
+      assert.equal(o.Questions.filter(q=>q.State==='open').length,state==='uncertain'?1:0);
+      if(state==='uncertain') assert.equal(o.Tasks[0].Status,'Needs-Input');
+    }
+  }
 });

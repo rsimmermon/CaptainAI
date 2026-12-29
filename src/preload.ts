@@ -21,3 +21,5 @@ contextBridge.exposeInMainWorld('captainClipboard', {
     return ipcRenderer.invoke('composer:clipboard-image');
   },
 });
+
+ipcRenderer.on('office:properties', () => document.dispatchEvent(new Event('captain-office-properties')));

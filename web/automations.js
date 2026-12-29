@@ -33,8 +33,7 @@ function automationPage() {
     ),
   );
   return (
-    title(
-      'Automations',
+    toolbar(
       'Office schedules and event rules',
       '<button id="new-rule" class="primary">+ New automation</button>',
     ) +

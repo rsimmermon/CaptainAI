@@ -1,9 +1,13 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell } from 'electron';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, screen, shell } from 'electron';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { join, dirname, basename } from 'node:path';
+import { openProcessDetails } from './process-window';
 import { config, startHost } from './host';
 
-const windowsAppId = app.isPackaged ? 'app.captainai.desktop' : `app.captainai.dev.${process.pid}`;
+const updater = join(dirname(process.execPath), '..', 'Update.exe');
+const installed = process.platform === 'win32' && app.isPackaged && existsSync(updater);
+const windowsAppId = installed ? 'com.squirrel.CaptainAI.CaptainAI' : app.isPackaged ? 'app.captainai.desktop' : `app.captainai.dev.${process.pid}`;
 const pngIcon = join(__dirname, '..', 'web', 'icon-512.png');
 const windowIcon = process.platform === 'win32' ? join(__dirname, '..', 'assets', 'icon.ico') : pngIcon;
 if (process.platform === 'win32') app.setAppUserModelId(windowsAppId);
@@ -14,19 +18,71 @@ if (process.platform === 'linux') {
 
 let win: BrowserWindow | null = null;
 let host: Awaited<ReturnType<typeof startHost>>;
+let quitApproved = false;
+let confirmingQuit = false;
+
+async function confirmQuit() {
+  if (confirmingQuit) return;
+  confirmingQuit = true;
+  try {
+    while (true) {
+      const activity = host.shutdownActivity();
+      const busy = activity.length > 0;
+      const options: Electron.MessageBoxOptions = {
+        title: 'Quit CaptainAI',
+        type: busy ? 'warning' : 'info',
+        message: busy ? 'Quit while office work is unfinished?' : 'Quit CaptainAI?',
+        detail: busy
+          ? activity.join('\n') + '\n\nQuitting will exit all agents and interrupt any running work. Queued work and pending questions are saved for the next launch.'
+          : 'All agents will exit. No work is currently running or waiting.',
+        buttons: ['Stay in CaptainAI', busy ? 'Quit and interrupt work' : 'Quit CaptainAI'],
+        defaultId: 0, cancelId: 0, noLink: true,
+      };
+      const result = win ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
+      if (result.response !== 1) return;
+      // A paired phone or scheduled rule may have started work during the idle prompt.
+      if (!busy && host.shutdownActivity().length) continue;
+      quitApproved = true;
+      app.quit();
+      return;
+    }
+  } finally { confirmingQuit = false; }
+}
+function mainWindowState(file: string) {
+  let bounds: Electron.Rectangle | undefined;
+  let maximized = false;
+  try {
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    const box = saved.bounds;
+    if ([box.x, box.y, box.width, box.height].every(Number.isSafeInteger) && box.width > 0 && box.height > 0) {
+      bounds = box;
+      maximized = saved.maximized === true;
+    }
+  } catch { /* First launch or an unreadable preference file. */ }
+  const area = bounds ? screen.getDisplayMatching(bounds).workArea : screen.getPrimaryDisplay().workArea;
+  const minWidth = Math.min(660, area.width);
+  const minHeight = Math.min(560, area.height);
+  const width = Math.min(area.width, Math.max(minWidth, bounds?.width ?? 1320));
+  const height = Math.min(area.height, Math.max(minHeight, bounds?.height ?? 900));
+  const position = bounds ? {
+    x: Math.max(area.x, Math.min(bounds.x, area.x + area.width - width)),
+    y: Math.max(area.y, Math.min(bounds.y, area.y + area.height - height)),
+  } : {};
+  return { options: {width, height, minWidth, minHeight, ...position}, maximized, restore: Boolean(bounds) };
+}
 async function openWindow() {
   if (win) {
     win.show();
     win.focus();
     return;
   }
-  win = new BrowserWindow({
+  const stateFile = join(app.getPath('userData'), 'main-window.json');
+  const state = mainWindowState(stateFile);
+  const mainWindow = new BrowserWindow({
     title: 'CaptainAI',
     icon: windowIcon,
-    width: 1320,
-    height: 900,
-    minWidth: 660,
-    minHeight: 560,
+    ...state.options,
+    show: false,
     backgroundColor: '#f7f8f4',
     webPreferences: {
       sandbox: true,
@@ -35,13 +91,44 @@ async function openWindow() {
       preload: join(__dirname, 'preload.js'),
     },
   });
+  win = mainWindow;
+  let maximized = state.maximized;
+  mainWindow.on('maximize', () => { maximized = true; });
+  mainWindow.on('unmaximize', () => { maximized = false; });
+  mainWindow.on('close', (event) => {
+    if (!quitApproved) {
+      event.preventDefault();
+      void confirmQuit();
+      return;
+    }
+    try {
+      const bounds = mainWindow.getNormalBounds();
+      writeFileSync(stateFile + '.tmp', JSON.stringify({bounds, maximized}), {mode: 0o600});
+      renameSync(stateFile + '.tmp', stateFile);
+    } catch (error) { console.warn('Could not save main window position.', error); }
+  });
+  if (state.restore) {
+    // On scaled Windows displays the native frame can round up during creation.
+    // Compensate using the actual outer size so it doesn't grow on every launch.
+    const target = state.options;
+    let width = target.width, height = target.height;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      mainWindow.setBounds({x: target.x, y: target.y, width, height});
+      const measured = mainWindow.getBounds();
+      if (measured.width === target.width && measured.height === target.height) break;
+      width += target.width - measured.width;
+      height += target.height - measured.height;
+    }
+  }
+  if (maximized) mainWindow.maximize();
+  mainWindow.show();
   if (process.platform === 'win32') {
     win.setAppDetails({
       appId: windowsAppId,
-      appIconPath: windowIcon,
+      appIconPath: installed ? join(dirname(updater), 'CaptainAI.exe') : windowIcon,
       appIconIndex: 0,
       relaunchDisplayName: 'CaptainAI',
-      relaunchCommand: app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${app.getAppPath()}"`,
+      relaunchCommand: installed ? `"${updater}" --processStart CaptainAI.exe` : app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${app.getAppPath()}"`,
     });
   }
   // Keep the macOS Command shortcuts and accept a PC keyboard's Control keys.
@@ -76,7 +163,23 @@ async function openWindow() {
   });
   await win.loadURL(host.url);
 }
-if (!app.requestSingleInstanceLock()) app.quit();
+function handleInstallerEvent() {
+  if (!installed) return false;
+  const event = process.argv[1];
+  if (event === '--squirrel-firstrun') {
+    void app.whenReady().then(async () => {
+      await dialog.showMessageBox({type: 'info', title: 'CaptainAI', message: 'CaptainAI was installed successfully.', detail: 'Open CaptainAI from the Start menu.'});
+      app.quit();
+    });
+  } else if (['--squirrel-install', '--squirrel-updated', '--squirrel-uninstall'].includes(event)) {
+    const action = event === '--squirrel-uninstall' ? '--removeShortcut' : '--createShortcut';
+    execFile(updater, [action, basename(process.execPath)], {windowsHide:true}, err => app.exit(err ? 1 : 0));
+  } else if (event === '--squirrel-obsolete') app.quit();
+  else return false;
+  return true;
+}
+if (handleInstallerEvent()) { /* Setup callbacks finish without starting the office host. */ }
+else if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => {
     win?.show();
@@ -120,8 +223,17 @@ else {
       Menu.setApplicationMenu(
         Menu.buildFromTemplate([
           ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : []),
+          ...(process.platform === 'darwin' ? [] : [{label:'File', submenu:[{role:'quit' as const}]}]),
           { role: 'editMenu' },
-          { role: 'viewMenu' },
+          { label: 'View', submenu: [
+            { label: 'Office Properties…', click: () => {
+              if (win) { win.focus(); win.webContents.send('office:properties'); }
+            } },
+            { label: 'Process Details…', click: () => { if (win) void openProcessDetails(win, windowIcon); } },
+            { type: 'separator' }, { role: 'reload' }, { role: 'forceReload' }, { role: 'toggleDevTools' },
+            { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
+            { type: 'separator' }, { role: 'togglefullscreen' },
+          ] },
           { role: 'windowMenu' },
         ]),
       );
@@ -137,5 +249,12 @@ else {
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });
-  app.on('before-quit', () => host?.close());
+  app.on('before-quit', (event) => {
+    if (host && !quitApproved) {
+      event.preventDefault();
+      void confirmQuit();
+      return;
+    }
+    host?.close();
+  });
 }

@@ -3,12 +3,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const manifest = require('../package.json');
-const source = path.dirname(require.resolve('electron/package.json'));
+const distribution = path.dirname(require('electron'));
 const mac = process.platform === 'darwin';
-const out = path.resolve('release', process.platform + '-' + process.arch);
+const out = path.resolve(process.argv[2] || path.join('release', process.platform + '-' + process.arch));
 const app = mac ? path.join(out, 'CaptainAI.app') : out;
 fs.mkdirSync(out, { recursive: true });
-fs.cpSync(path.join(source, 'dist', ...(mac ? ['Electron.app'] : [])), app, {
+fs.cpSync((mac ? path.resolve(distribution, '../..') : distribution), app, {
   recursive: true,
   verbatimSymlinks: true,
 });
@@ -52,6 +52,17 @@ if (mac) {
     const groups = Resource.IconGroupEntry.fromEntries(resources.entries);
     for (const { id, lang } of groups.length ? groups : [{ id: 1, lang: 1033 }]) {
       Resource.IconGroupEntry.replaceIconsForResource(resources.entries, id, lang, icons);
+    }
+    for (const version of Resource.VersionInfo.fromEntries(resources.entries)) {
+      for (const language of version.getAllLanguagesForStringValues()) {
+        version.setStringValues(language, {
+          ProductName: 'CaptainAI', FileDescription: 'CaptainAI', CompanyName: 'Rob Simmermon',
+          OriginalFilename: 'CaptainAI.exe', InternalName: 'CaptainAI', SquirrelAwareVersion: '1',
+        });
+      }
+      version.setProductVersion(manifest.version);
+      version.setFileVersion(manifest.version);
+      version.outputToResourceEntries(resources.entries);
     }
     resources.outputResource(exe);
     fs.writeFileSync(binary, Buffer.from(exe.generate()));

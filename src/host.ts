@@ -6,7 +6,8 @@ import { homedir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { discoverEngines } from './catalog';
 import { Offices } from './office';
-import type { Runner } from './runner';
+import { launchPreview, type Runner } from './runner';
+import { fingerprint } from './sessions';
 
 const web = resolve(__dirname, '../web');
 const files: Record<string, string> = {
@@ -91,6 +92,22 @@ export async function startHost(options: HostOptions, runner?: Runner) {
           res.writeHead(401).end('Open the pairing link from your desktop.');
           return;
         }
+        if (path === '/api/launch-preview' && req.method === 'POST') {
+          const v = await body(req);
+          const office = offices.list.find(o => o.ID === v.OfficeID);
+          if (!office || !['Codex', 'Claude', 'Custom'].includes(v.Engine)) throw Error('Choose an office and engine.');
+          const saved = office.Agents.find(a => a.ID === v.ID);
+          const agent = { ...saved, Engine:v.Engine, Workspace:v.Workspace, Model:String(v.Model || ''),
+            Effort:String(v.Effort || ''), Command:v.Engine === 'Custom' ? String(v.Command || '') : '',
+            Args:Array.isArray(v.Args) ? v.Args.map(String) : [] };
+          const cwd = agent.Workspace === 'worktree' ? saved?.WorkPath || '{worktree}' : office.Root;
+          const worker = saved?.ID !== office.Lead;
+          const previous = saved && office.Sessions?.[saved.ID + (worker ? '/work' : '/office')];
+          const scope = fingerprint([agent.Engine,cwd,agent.Model,agent.Command,agent.Args,agent.Workspace]);
+          const id = previous?.scope === scope ? previous.id : undefined;
+          res.end(JSON.stringify({ command: launchPreview(agent, cwd, worker, id) }));
+          return;
+        }
         if (path === '/api/engines' && req.method === 'GET') {
           res.end(JSON.stringify(await getCatalog()));
           return;
@@ -139,7 +156,7 @@ export async function startHost(options: HostOptions, runner?: Runner) {
           res.writeHead(404).end();
           return;
         }
-        res.end(JSON.stringify(offices.list));
+        res.end(JSON.stringify(offices.view()));
         return;
       }
       const name = path === '/' ? 'index.html' : path.slice(1);
@@ -210,6 +227,17 @@ export async function startHost(options: HostOptions, runner?: Runner) {
     bound.port;
   return {
     url: origin + '/#desktop=' + admin,
+    shutdownActivity: () => offices.list.flatMap(office => {
+      const counts: [number, string][] = [
+        [office.Running ? 1 : 0, 'running'],
+        [office.Queue.length, 'queued'],
+        [office.Questions.filter(q => ['open','review'].includes(q.State) ||
+          ['waiting','queued','running','unconfirmed'].includes(q.Delivery ?? '')).length, 'pending questions or answers'],
+        [office.Tasks.filter(t => ['In-Progress','Blocked','Needs-Input'].includes(t.Status)).length, 'unfinished active tasks'],
+      ];
+      const items = counts.filter(([count]) => count).map(([count,label]) => count + ' ' + label);
+      return items.length ? [office.Name + ' — ' + items.join(', ')] : [];
+    }),
     close: () => {
       offices.stop();
       server.close();
