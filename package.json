@@ -1,0 +1,23 @@
+{
+  "name": "captainai",
+  "productName": "CaptainAI",
+  "version": "0.1.0",
+  "private": true,
+  "description": "An agent office for desktop and phone",
+  "main": "dist/desktop.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "npm run build && electron .",
+    "host": "npm run build && node dist/host.js",
+    "test": "npm run build && node tests/office.test.cjs",
+    "package": "npm run build && node scripts/package.cjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.1",
+    "electron": "44.0.0",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

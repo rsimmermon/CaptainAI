@@ -1,0 +1,13 @@
+.captainai/
+node_modules/
+dist/
+release/
+.captain-worktrees/
+.env
+.env.*
+!.env.example
+offices.json
+offices.json.tmp
+attachments/
+*.pem
+*.key

@@ -1,0 +1,77 @@
+# CaptainAI
+
+CaptainAI is an Electron desktop app for managing a repo and its AI agents as an office. The Node.js host owns the work queue, task board and conversation history. A paired phone uses the same office through a responsive web app. Keep the host running while using the phone.
+
+## Run on Windows, macOS or Linux
+
+Install Node.js 22.12 or newer, then run these commands in this folder.
+
+```sh
+npm ci
+npm start
+```
+
+Development starts with the current directory as the first office. A packaged desktop app asks for its first repo folder. Use the office selector to create or reopen another office. Each office starts with one editable orchestrator. Configure its CLI under **Agents → Edit agent** before sending work.
+
+`npm run package` produces the native desktop distribution in `release/<platform>-<architecture>/`. Run it on each target operating system and architecture. Distribute the whole Windows or Linux folder, or the macOS application bundle. The macOS build uses local ad-hoc signing. Store installers, distribution certificates and notarization are outside this build.
+
+## Work in an office
+
+- **Home** shows an empty floor and a composer for the orchestrator.
+- **Tasks** organizes cards into To-Do, In-Progress, Blocked, Needs-Input and Done. Open a card to edit its brief, status or assignee.
+- **Conversations** shows operator messages, handoffs, results, questions and failures in order. Linked cards open the associated task.
+- **Agents** configures each CLI, model, thinking level, role description and goals. Choose a role template to fill the description and goals, then edit either field. Both appear on the agent card and in the session. The orchestrator panel and worker cards show status and the percentage of the model context window used. Expand Agents in the navigation to search names and recent notes or open a session. An idle agent shows Sleeping 15 minutes after its last recorded run ends.
+
+Choose **Agents → Open session** to read one agent’s transcript. Messages support Markdown and a per-message source view. The composer shows the agent’s status, model, thinking level and context usage. Selecting a specialist in Conversations or writing in their session sends the orchestrator a request with that specialist identified. The orchestrator chooses the assignee and records the work on the board.
+
+Send a follow-up during a run to queue it on the host. Pending messages appear on connected devices and can be removed until delivery begins. Enter or Return sends a prompt containing text. Shift+Enter, Ctrl+Enter and Cmd+Enter insert a line break. Paste an image, drop files onto the composer, or use the paperclip. Review or remove the attachments before sending. The paper-plane button also sends attachment-only prompts. Drafts support up to 10 files totaling 24 MiB, with a 7 MiB limit per native image.
+
+Every orchestrator turn receives the roster, board, conversation history and pending work. The orchestrator can reply, change a task or dispatch work. In Add/Edit Agent, choose **Shared office folder** (the default) or **Dedicated Git worktree**. On the first dedicated run, the host creates a branch at the office checkout’s current commit and a checkout beside the repository under `.captain-worktrees/<office ID>/<agent ID>`. Each later run reuses it, including uncommitted edits. Switching to shared mode or deleting the agent preserves its worktree for review. Worktrees separate checkouts; CLI and OS permissions govern access outside the working directory. Each office processes one run at a time. Worker results return to the orchestrator for review. The host saves queued work between restarts and flags interrupted assignments for review.
+
+## Configure an engine
+
+Sign in to Claude Code or Codex on the host and make the CLI available to the desktop process. Use model names and effort settings supported by your installed CLI. A blank model or effort uses the CLI default. Claude uses its configured noninteractive permissions. Codex workers use its workspace-write sandbox. Agent processes inherit the host account's environment.
+
+For another installed agent, choose **Custom**, enter an executable and put one argument on each line. Arguments support `{model}`, `{effort}`, `{root}` and `{prompt}`. The host also writes the prompt to stdin and reads the response from stdout. Use a wrapper for an engine that only offers an interactive terminal. A custom orchestrator must follow the JSON decision format included in its prompt. A worker may return plain text or a JSON envelope such as:
+
+```json
+{"output":"Finished the assignment.","context":"4,120 / 128,000 tokens"}
+```
+
+Claude context comes from the most recent model response. Codex context comes from token-count telemetry for the specific run. The card shows “Unavailable” until the adapter has a measurement. Idle agents display the last run’s reading.
+
+## Pair a phone
+
+1. Make the host reachable through HTTPS from the phone. A private HTTPS reverse proxy can forward to the default loopback listener at `127.0.0.1:7411`. Alternatively, configure the built-in HTTPS listener using the variables below. The phone and desktop must trust its certificate.
+2. In the desktop sidebar, choose **Pair phone**, enter the reachable HTTPS origin and copy the generated link to the phone. The link is single-use and expires after five minutes.
+3. Open the link in the phone browser. Use **Add to Home Screen** for a standalone shortcut. The phone can switch offices, send messages, edit tasks and manage agents. Restarting the host invalidates paired device tokens.
+
+A paired device has operator access to every office on this host, including custom executable configuration. Share pairing links with trusted operators.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `CAPTAIN_LISTEN` | Listener address. Defaults to `127.0.0.1`. For direct HTTPS, use a hostname covered by the certificate that resolves to the host's LAN address. |
+| `CAPTAIN_PORT` | Listener port, default 7411. |
+| `CAPTAIN_CERT`, `CAPTAIN_KEY` | Paths to PEM certificate chain and private key for direct HTTPS. |
+| `CAPTAIN_PUBLIC_URL` | HTTPS origin prefilled in the pairing dialog. |
+| `CAPTAIN_DATA` | Override the office state directory. Electron defaults to its per-user app data directory. |
+
+For a host without a desktop, `npm run host` prints a private administrator link and stores data in `~/.captainai` by default.
+
+## Verification
+
+`npm test` compiles the TypeScript host and exercises pairing, office isolation, orchestrator protection, dispatch, context reporting, persistence and final board review using a deterministic runner. Set `CAPTAIN_TEST_CLI=1` to run that workflow through a real child process with a local fixture CLI. Both modes run without AI credentials.
+
+## Office automations
+
+Open **Automations → New automation** on desktop or a paired phone. Choose a trigger, optional conditions, and an action. **Test rule** previews the draft against office data without saving or running it. Enable the rule and save it to arm it.
+
+Intervals start one interval after enabling. Weekly schedules follow the selected days, local time and IANA time zone. A nonexistent local time during a spring clock change is skipped; a repeated local time fires once. The local host checks due work every ten seconds while running. After sleep or restart, each overdue schedule catches up once and records the missed period.
+
+Event rules can watch operator prompt submission, successful turns (including questions), completed worker reports, failed turns, transitions to Done, or time spent Blocked. The changed-files condition uses paths the worker reports for that assignment. Conditions can also filter by agent, task status, existing task title, or pending questions. Open-task title checks are case-insensitive substrings. Pending-question checks use the linked task when present and otherwise the whole office.
+
+Choose a Conversations notification to avoid an additional model call, or send an instruction to the orchestrator with an optional preferred specialist. Matching worker-report instructions join the normal result review. The same rule cannot repeat within the resulting chain of automated handoffs. Each rule retains its latest 100 history entries.
+
+## Project guides
+
+See the [agent guide](AGENTS.md) for architecture and development conventions, [office questions](docs/office-questions.md) for the question lifecycle, and [contribution policy](.github/CONTRIBUTING.md) for repository maintenance.

@@ -1,0 +1,1502 @@
+const $ = (selector) => document.querySelector(selector);
+const esc = (value) =>
+  String(value ?? '').replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+  );
+const paths = {
+  Home: 'M3 10 12 3l9 7v10h-6v-7H9v7H3z',
+  Tasks: 'M3 4h18v16H3z M9 4v16 M15 4v16',
+  Conversations: 'M3 14l3-9h12l3 9v5H3z M3 14h5l2 3h4l2-3h5',
+  Agents:
+    'M16 21v-2a5 5 0 0 0-10 0v2 M15 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M17 5q6 3 1 7 M18 15q4 1 4 5',
+  Automations: 'M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9 M12 7v5l4 2',
+};
+const icon = (key) =>
+  '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="' + paths[key] + '"/></svg>';
+const stages = ['To-Do', 'In-Progress', 'Blocked', 'Needs-Input', 'Done'];
+const colors = ['#8e9c91', '#518fbc', '#b76552', '#c29233', '#4e8c67'];
+let offices = [],
+  office,
+  page = 'Home',
+  busy = false,
+  draft = {},
+  revision = '',
+  modalAction,
+  timer;
+const credentials = new URLSearchParams(location.hash.slice(1));
+async function connect() {
+  const admin = credentials.get('desktop'),
+    code = credentials.get('pair');
+  if (admin || code) history.replaceState(null, '', location.pathname);
+  if (admin) {
+    localStorage.setItem('captain-token', admin);
+    localStorage.setItem('captain-admin', 'yes');
+  } else if (code) {
+    const res = await fetch('/api/redeem', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+    if (!res.ok) throw Error(await res.text());
+    localStorage.setItem('captain-token', (await res.json()).token);
+    localStorage.removeItem('captain-admin');
+  }
+  $('#pair').hidden = !localStorage.getItem('captain-admin');
+  await refresh();
+  setInterval(refresh, 1800);
+}
+function toast(msg) {
+  $('#toast').textContent = msg;
+  clearTimeout(timer);
+  timer = setTimeout(() => ($('#toast').textContent = ''), 3800);
+}
+async function api(change, route) {
+  const response = await fetch(route || (change ? '/api/change' : '/api/state'), {
+    method: change ? 'POST' : 'GET',
+    headers: {
+      Authorization: 'Bearer ' + (localStorage.getItem('captain-token') || ''),
+      'Content-Type': 'application/json',
+    },
+    body: change ? JSON.stringify(change) : undefined,
+  });
+  if (!response.ok) throw Error(await response.text());
+  return response.json();
+}
+function update(list) {
+  offices = list;
+  office = list.find((o) => o.ID === localStorage.getItem('captain-office')) || list[0];
+  for (const k of ['Tasks', 'Queue', 'Inbox', 'Questions']) office[k] ??= [];
+  $('#offices').innerHTML =
+    list.map((o) => '<option value="' + esc(o.ID) + '">' + esc(o.Name) + '</option>').join('') +
+    '<option value="+">+ New office</option>';
+  $('#offices').value = office.ID;
+  $('#connection').textContent = 'Host connected';
+  $('#crumb').textContent = office.Name;
+  const next =
+    office.ID +
+    ':' +
+    office.Revision +
+    ':' +
+    page +
+    ':' +
+    office.Agents.map((a) => a.Context + agentStatus(a)).join('|');
+  if (next !== revision) {
+    revision = next;
+    render();
+  }
+}
+function selectingConversation() {
+  const input = document.activeElement;
+  if (input?.id === 'message' && input.selectionStart !== input.selectionEnd) return true;
+  const selected = window.getSelection();
+  if (!selected || selected.isCollapsed) return false;
+  return [selected.anchorNode, selected.focusNode].some((node) => {
+    const element = node?.nodeType === 1 ? node : node?.parentElement;
+    return Boolean(element?.closest('.session-message'));
+  });
+}
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  try {
+    const latest = await api();
+    // Replacing the transcript DOM mid-selection clears the native copy range.
+    if (!office || (!resizingHome && !selectingConversation())) update(latest);
+  } catch (e) {
+    $('#connection').textContent = 'Disconnected';
+    if (!office)
+      $('#content').innerHTML =
+        '<div class="wrap"><h1>Connect to your office</h1><p class="sub">' +
+        esc(e.message) +
+        '</p></div>';
+  } finally {
+    busy = false;
+  }
+}
+async function change(values) {
+  const result = await api({ OfficeID: office?.ID, Revision: office?.Revision, ...values });
+  if (values.Action === 'office') {
+    localStorage.setItem('captain-office', result.at(-1).ID);
+    page = 'Home';
+  }
+  update(result);
+}
+function dialog(title, fields, label, action) {
+  $('#dialogtitle').textContent = title;
+  $('#fields').innerHTML = fields;
+  $('#submit').textContent = label;
+  $('#submit').disabled = false;
+  $('#formerror').textContent = '';
+  modalAction = action;
+  $('#dialog').showModal();
+}
+$('#close').onclick = () => $('#dialog').close();
+$('#form').onsubmit = async (e) => {
+  e.preventDefault();
+  $('#submit').disabled = true;
+  try {
+    await modalAction(Object.fromEntries(new FormData(e.target)));
+    $('#dialog').close();
+  } catch (err) {
+    $('#formerror').textContent = err.message;
+  } finally {
+    $('#submit').disabled = false;
+  }
+};
+const field = (name, label, value = '', required = false) =>
+  '<label>' +
+  label +
+  '<input name="' +
+  name +
+  '" value="' +
+  esc(value) +
+  '" ' +
+  (required ? 'required' : '') +
+  '></label>';
+const area = (name, label, value = '') =>
+  '<label>' + label + '<textarea name="' + name + '">' + esc(value) + '</textarea></label>';
+function select(name, label, options, value) {
+  return (
+    '<label>' +
+    label +
+    '<select name="' +
+    name +
+    '">' +
+    options
+      .map(
+        ([key, text]) =>
+          '<option value="' +
+          esc(key) +
+          '" ' +
+          (key === value ? 'selected' : '') +
+          '>' +
+          esc(text) +
+          '</option>',
+      )
+      .join('') +
+    '</select></label>'
+  );
+}
+$('#offices').onchange = (e) => {
+  const key = e.target.value;
+  if (key === '+') {
+    e.target.value = office.ID;
+    dialog(
+      'Open a new office',
+      field('Name', 'Office name', '', true) +
+        field('Root', 'Absolute repo folder on this host', '', true),
+      'Create office',
+      (v) => change({ Action: 'office', ...v }),
+    );
+    return;
+  }
+  localStorage.setItem('captain-office', key);
+  page = 'Home';
+  update(offices);
+};
+$('#pair').onclick = async () => {
+  try {
+    const res = await fetch('/api/pair', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + localStorage.getItem('captain-token') },
+    });
+    if (!res.ok) throw Error(await res.text());
+    const { code, origin } = await res.json();
+    dialog(
+      'Pair a phone',
+      '<p>Enter the HTTPS address that reaches this host from your phone. The link grants office control and expires in five minutes.</p>' +
+        field(
+          'origin',
+          'Remote HTTPS address',
+          origin || localStorage.getItem('captain-origin') || '',
+          true,
+        ),
+      'Create link',
+      async (v) => {
+        const url = new URL(v.origin);
+        if (url.protocol !== 'https:')
+          throw Error('Use the HTTPS address of the host or its reverse proxy.');
+        localStorage.setItem('captain-origin', url.origin);
+        setTimeout(
+          () =>
+            dialog(
+              'Phone pairing link',
+              area('link', 'Open on your phone within five minutes', url.origin + '/#pair=' + code),
+              'Close',
+              async () => {},
+            ),
+          0,
+        );
+      },
+    );
+  } catch (err) {
+    toast(err.message);
+  }
+};
+const nameOf = (id) => office.Agents.find((a) => a.ID === id)?.Name || 'Unassigned';
+function title(name, sub, action = '') {
+  return (
+    '<div class="title"><div><h1>' +
+    esc(name) +
+    '</h1><div class="sub">' +
+    esc(sub) +
+    '</div></div>' +
+    action +
+    '</div>'
+  );
+}
+let sessionID = '',
+  inboxRecipient = '';
+const sourceMessages = new Set(),
+  sending = new Set(),
+  scrollPositions = new Map();
+function recipient() {
+  const key =
+    page === 'Session' ? sessionID : page === 'Conversations' ? inboxRecipient : office.Lead;
+  return office.Agents.find((a) => a.ID === key) || office.Agents.find((a) => a.ID === office.Lead);
+}
+function tasksFor(a) {
+  return office.Tasks.filter(
+    (t) =>
+      t.Assignee === a.ID || (a.ID === office.Lead && !t.Assignee && t.Status === 'Needs-Input'),
+  );
+}
+let needsView = false;
+function pendingQuestions(agent) {
+  return (office.Questions || []).filter(
+    (q) => q.State === 'open' && (!agent || q.AgentID === agent.ID),
+  );
+}
+function questionList(open) {
+  if (!open.length) return '';
+  return (
+    '<div class="question-list">' +
+    open.map((q) => '<div data-answer-question="' + esc(q.ID) + '"></div>').join('') +
+    '</div>'
+  );
+}
+function inboxFilter(mode) {
+  const label =
+    mode === 'all' ? 'All conversations' : 'Needs You (' + pendingQuestions().length + ')';
+  const pressed =
+    page === 'Conversations' ? ' aria-pressed="' + ((mode === 'needs') === needsView) + '"' : '';
+  return (
+    '<button type="button" class="outline" data-inbox-mode="' +
+    mode +
+    '"' +
+    pressed +
+    '>' +
+    label +
+    '</button>'
+  );
+}
+function agentStatus(a) {
+  if (pendingQuestions(a).length) return 'Needs You';
+  if (office.Running?.AgentID === a.ID) return 'Working';
+  const tasks = tasksFor(a);
+  if (
+    tasks.some(
+      (t) =>
+        t.Status === 'Needs-Input' &&
+        !(office.Questions || []).some(
+          (q) => q.TaskID === t.ID && (q.State === 'review' || q.Delivery === 'queued'),
+        ),
+    )
+  )
+    return 'Needs You';
+  if (office.Queue.some((j) => j.AgentID === a.ID)) return 'Queued';
+  if (a.LastError) return 'Failed';
+  if (tasks.some((t) => t.Status === 'Blocked')) return 'Blocked';
+  if (a.LastTurnEndedAt && Date.now() - a.LastTurnEndedAt >= 15 * 60_000) return 'Sleeping';
+  return 'Idle';
+}
+function badge(a) {
+  const status = agentStatus(a);
+  return '<span class="session-status" data-state="' + status + '"><i></i>' + status + '</span>';
+}
+function contextPercent(value) {
+  const text = String(value ?? '').trim();
+  const ratio = text.match(/^([\d,.'\s]+)\s*\/\s*([\d,.'\s]+)(?:\s+tokens)?$/i);
+  const direct = text.match(/^(\d+(?:\.\d+)?)\s*%$/);
+  const count = (v) => Number(v.replace(/[,.‘'\s]/g, ''));
+  const percent =
+    ratio && count(ratio[2]) > 0
+      ? (100 * count(ratio[1])) / count(ratio[2])
+      : direct
+        ? Number(direct[1])
+        : NaN;
+  return Number.isFinite(percent) ? Math.min(100, Math.max(0, Math.round(percent))) : null;
+}
+function contextMeter(a) {
+  const used = contextPercent(a.Context);
+  const label = used === null ? 'Unavailable' : used + '%';
+  return (
+    '<span class="ctx-meter" title="Context usage: ' +
+    label +
+    '"><span class="ctx-track" ' +
+    (used === null
+      ? 'aria-hidden="true"'
+      : 'role="meter" aria-label="Context used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' +
+        used +
+        '"') +
+    '><i style="width:' +
+    (used ?? 0) +
+    '%"></i></span><span>' +
+    label +
+    '</span></span>'
+  );
+}
+const agentQueries = new Map();
+function agentInfo(a) {
+  const tasks = tasksFor(a);
+  const job =
+    office.Running?.AgentID === a.ID
+      ? office.Running
+      : office.Queue.find((j) => j.AgentID === a.ID);
+  const task =
+    office.Tasks.find((t) => t.ID === job?.TaskID) ||
+    ['Needs-Input', 'Blocked', 'In-Progress', 'To-Do']
+      .map((status) => tasks.find((t) => t.Status === status))
+      .find(Boolean);
+  const last = office.Inbox.findLast(
+    (m) => m.From !== 'You' && m.AgentIDs?.includes(a.ID) && (m.From === a.Name || m.To === 'You'),
+  );
+  return { task, note: a.LastError || last?.Text || '' };
+}
+function rosterSearch(scope) {
+  return (
+    '<input type="search" id="' +
+    scope +
+    '-search" class="roster-search" aria-label="Search agents and notes" placeholder="Search agents and notes" value="' +
+    esc(agentQueries.get(office.ID + '/' + scope) || '') +
+    '">'
+  );
+}
+function portrait(a) {
+  const n = Number.isInteger(a.Avatar) ? a.Avatar : 0;
+  return (
+    '<span class="roster-avatar" aria-hidden="true" style="background-position:' +
+    ((n % 4) * 100) / 3 +
+    '% ' +
+    (Math.floor(n / 4) * 100) / 3 +
+    '%"></span>'
+  );
+}
+function rosterRow(a, compact) {
+  const { task, note } = agentInfo(a),
+    status = agentStatus(a),
+    lead = a.ID === office.Lead;
+  const model = a.Model || 'Default model',
+    engine = a.Engine === 'Custom' ? a.Command : a.Engine;
+  const search = esc(
+    [a.Name, model, engine, status, a.Effort, task?.Title, note.slice(0, 1024)]
+      .join(' ')
+      .toLowerCase(),
+  );
+  const id = esc(a.ID),
+    avatar = portrait(a);
+  const name =
+    '<strong>' +
+    esc(a.Name) +
+    '</strong>' +
+    (lead ? ' <small class="lead-tag">Orchestrator</small>' : '');
+  if (compact)
+    return (
+      '<button class="rail-agent" data-session="' +
+      id +
+      '" data-search="' +
+      search +
+      '" ' +
+      (page === 'Session' && sessionID === a.ID ? 'aria-current="page"' : '') +
+      '>' +
+      avatar +
+      '<span class="rail-details"><span class="rail-name">' +
+      name +
+      '</span><span class="rail-model"><span>' +
+      esc(a.Model || a.Engine) +
+      '</span>' +
+      badge(a) +
+      '</span>' +
+      contextMeter(a) +
+      (task ? '<span class="rail-task">' + esc(task.Title) + '</span>' : '') +
+      (pendingQuestions(a).length
+        ? '<span class="rail-question">' + esc(pendingQuestions(a)[0].items[0].question) + '</span>'
+        : '') +
+      '</span></button>'
+    );
+  return (
+    '<article class="roster-card ' +
+    (lead ? 'roster-lead' : '') +
+    '" data-search="' +
+    search +
+    '"><div class="roster-head">' +
+    avatar +
+    '<div class="roster-who"><h2>' +
+    name +
+    '</h2><span>' +
+    esc(engine) +
+    ' · ' +
+    esc(model) +
+    ' · Reasoning effort: ' +
+    esc(a.Effort || 'default') +
+    '</span></div>' +
+    badge(a) +
+    '</div>' +
+    (task
+      ? '<button class="roster-task" data-task="' +
+        esc(task.ID) +
+        '">' +
+        esc(task.Title) +
+        '</button>'
+      : '') +
+    agentProfile(a) +
+    questionList(pendingQuestions(a)) +
+    (note ? '<p class="roster-note">' + esc(note.slice(0, 280)) + '</p>' : '') +
+    '<div class="roster-context"><span>Context</span>' +
+    contextMeter(a) +
+    '</div>' +
+    (lead
+      ? '<div class="roster-stats">' +
+        [
+          ['In progress', 'In-Progress'],
+          ['Blocked', 'Blocked'],
+          ['Needs you', 'Needs-Input'],
+        ]
+          .map(
+            ([label, s]) =>
+              '<span><b>' +
+              office.Tasks.filter((t) => t.Status === s).length +
+              '</b> ' +
+              label +
+              '</span>',
+          )
+          .join('') +
+        '</div>'
+      : '') +
+    '<div class="roster-actions"><button data-edit="' +
+    id +
+    '">Edit</button>' +
+    (lead ? '' : '<button data-delete="' + id + '">Delete</button>') +
+    '<button class="outline" data-session="' +
+    id +
+    '">Open session</button></div>' +
+    (lead ? '<div class="session roster-compose">' + composer() + '</div>' : '') +
+    '</article>'
+  );
+}
+function expandedRoster() {
+  return localStorage.getItem('captain-agent-tree/' + office.ID) === 'open';
+}
+function paintNavigation() {
+  const open = expandedRoster();
+  const links = Object.keys(paths)
+    .map((k) => {
+      const active = k === page || (page === 'Session' && k === 'Agents');
+      const link =
+        '<button data-page="' +
+        k +
+        '" ' +
+        (active ? 'class="active" aria-current="page"' : '') +
+        '>' +
+        icon(k) +
+        k +
+        '</button>';
+      return k === 'Agents'
+        ? '<div class="agents-branch">' +
+            link +
+            '<button id="toggle-roster" aria-controls="agent-tree" aria-expanded="' +
+            open +
+            '" aria-label="' +
+            (open ? 'Collapse' : 'Expand') +
+            ' agent list">' +
+            '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>' +
+            '</button></div>'
+        : link;
+    })
+    .join('');
+  const oldTop = $('#agent-tree .rail-list')?.scrollTop || 0;
+  $('#nav').innerHTML =
+    links +
+    '<section id="agent-tree" ' +
+    (open ? '' : 'hidden') +
+    '>' +
+    (open
+      ? rosterSearch('rail') +
+        '<div class="rail-list">' +
+        office.Agents.map((a) => rosterRow(a, true)).join('') +
+        '</div><p class="roster-empty" hidden>No matching agents</p>'
+      : '') +
+    '</section>';
+  document.body.classList.toggle('tree-open', open);
+  if (open) {
+    bindSearch('rail', $('#agent-tree'));
+    $('#agent-tree .rail-list').scrollTop = oldTop;
+  }
+}
+function bindSearch(scope, region) {
+  const input = $('#' + scope + '-search');
+  const filter = () => {
+    const query = input.value.trim().toLowerCase();
+    let hits = 0;
+    for (const row of region.querySelectorAll('[data-search]')) {
+      row.hidden = !row.dataset.search.includes(query);
+      if (!row.hidden) hits++;
+    }
+    region.querySelector('.roster-empty').hidden = hits > 0;
+  };
+  input.oninput = () => {
+    agentQueries.set(office.ID + '/' + scope, input.value);
+    filter();
+  };
+  filter();
+}
+function sessionTitle(a) {
+  return (
+    '<div class="session-bar">' +
+    portrait(a) +
+    '<strong>' +
+    esc(a.Name) +
+    '</strong>' +
+    badge(a) +
+    '<span>' +
+    esc(a.Engine) +
+    '</span><button type="button" class="session-config" data-edit="' +
+    esc(a.ID) +
+    '">Settings</button></div>'
+  );
+}
+function queueList(a, all = false) {
+  const jobs = office.Queue.filter((j) => all || j.AgentID === a.ID || j.RequestedAgentID === a.ID);
+  if (!jobs.length) return '';
+  return (
+    '<div class="session-queue"><strong>Queued · ' +
+    jobs.length +
+    '</strong>' +
+    jobs
+      .map(
+        (j) =>
+          '<div class="queued-row"><span>' +
+          esc(nameOf(j.AgentID)) +
+          ' · ' +
+          esc(j.Brief) +
+          (j.Attachments?.length ? ' · ' + j.Attachments.map((f) => esc(f.name)).join(', ') : '') +
+          '</span>' +
+          (j.MessageID
+            ? '<button type="button" aria-label="Remove queued message" data-withdraw="' +
+              esc(j.MessageID) +
+              '">Remove</button>'
+            : '') +
+          '</div>',
+      )
+      .join('') +
+    '</div>'
+  );
+}
+const attachmentDrafts = new Map();
+const iconButton = (path) =>
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' +
+  path +
+  '"/></svg>';
+const planeIcon = iconButton('m22 2-7 20-4-9-9-4 20-7ZM11 13 22 2');
+const clipIcon = iconButton(
+  'm8 13 7-7a3 3 0 0 1 4 4L9 20a5 5 0 0 1-7-7L13 2a2 2 0 0 1 1-1 M6 15l9-9',
+);
+function addFiles(key, files) {
+  const staged = attachmentDrafts.get(key) || [];
+  const incoming = Array.from(files);
+  if (
+    staged.length + incoming.length > 10 ||
+    [...staged.map((f) => f.file), ...incoming].reduce((n, f) => n + f.size, 0) > 24 * 1024 * 1024
+  ) {
+    toast('Choose up to 10 attachments totaling 24 MiB or less.');
+    return;
+  }
+  if (
+    incoming.some((f) => /^image\/(jpeg|png|gif|webp)$/.test(f.type) && f.size > 7 * 1024 * 1024)
+  ) {
+    toast('Images must be 7 MiB or smaller.');
+    return;
+  }
+  for (const file of incoming)
+    staged.push({
+      file,
+      preview: /^image\/(png|jpeg|webp|gif)$/.test(file.type) ? URL.createObjectURL(file) : '',
+    });
+  attachmentDrafts.set(key, staged);
+  render();
+}
+function filePayload(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(Error('Could not read ' + file.name));
+    reader.onload = () => resolve({ name: file.name, data: String(reader.result).split(',')[1] });
+    reader.readAsDataURL(file);
+  });
+}
+function draftChips(key) {
+  return (attachmentDrafts.get(key) || [])
+    .map(
+      ({ file, preview }, i) =>
+        '<div class="file-chip">' +
+        (preview ? '<img src="' + esc(preview) + '" alt="">' : clipIcon) +
+        '<span>' +
+        esc(file.name) +
+        '</span><button type="button" data-remove-file="' +
+        i +
+        '" aria-label="Remove ' +
+        esc(file.name) +
+        '">×</button></div>',
+    )
+    .join('');
+}
+function pasteFiles(data) {
+  let files = Array.from(data?.files || []);
+  if (!files.length)
+    files = Array.from(data?.items || [])
+      .filter((i) => i.kind === 'file')
+      .map((i) => i.getAsFile())
+      .filter(Boolean);
+  const images = files.filter((f) => f.type.startsWith('image/'));
+  return images.length ? images : files;
+}
+function pasteIntoComposer(event, key, input) {
+  const data = event.clipboardData,
+    files = pasteFiles(data);
+  if (files.length) {
+    event.preventDefault();
+    addFiles(key, files);
+    return;
+  }
+  // Browsers own ordinary text paste. On desktop Chromium sometimes exposes
+  // only the text flavor of a native bitmap, so check during this paste gesture.
+  if (!window.captainClipboard || !event.isTrusted) return;
+  const read = window.captainClipboard.imageForPaste();
+  if (!read) return;
+  event.preventDefault();
+  const text = data?.getData('text/plain') || '';
+  const original = input.value,
+    start = input.selectionStart,
+    end = input.selectionEnd;
+  const insertText = () => {
+    if (!text) return;
+    const current = $('#message');
+    if (current && office.ID + '/' + recipient().ID === key) {
+      if (current.value === original) current.setSelectionRange(start, end);
+      if (document.activeElement === current && document.execCommand('insertText', false, text))
+        return;
+      current.setRangeText(text, current.selectionStart, current.selectionEnd, 'end');
+      current.dispatchEvent(new Event('input', { bubbles: true }));
+    } else {
+      const value = draft[key] ?? input.value;
+      draft[key] = value.slice(0, start) + text + value.slice(end);
+    }
+  };
+  return read
+    .then((image) => {
+      if (image?.error) {
+        toast(image.error);
+        return;
+      }
+      if (!image) {
+        insertText();
+        return;
+      }
+      const file = new File([image.bytes], 'paste-' + Date.now() + '.' + image.type.split('/')[1], {
+        type: image.type,
+      });
+      addFiles(key, [file]);
+    })
+    .catch((err) => {
+      if (text) insertText();
+      else toast(err.message);
+    });
+}
+function composerKey(e, input, submit) {
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  if (e.shiftKey || e.ctrlKey || e.metaKey) {
+    input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return;
+  }
+  if (!e.repeat && input.value.trim()) submit();
+}
+function composer() {
+  const a = recipient(),
+    key = office.ID + '/' + a.ID,
+    pending = Boolean(office.Running || office.Queue.length);
+  const composerLabel =
+    a.ID === office.Lead
+      ? 'Message ' + a.Name
+      : 'Message ' + nameOf(office.Lead) + ' about ' + a.Name;
+  const targets =
+    page === 'Conversations'
+      ? '<select id="recipient" aria-label="Agent context for the orchestrator">' +
+        office.Agents.map(
+          (v) =>
+            '<option value="' +
+            esc(v.ID) +
+            '" ' +
+            (v.ID === a.ID ? 'selected' : '') +
+            '>' +
+            esc(v.Name) +
+            '</option>',
+        ).join('') +
+        '</select>'
+      : '<strong>' + esc(a.Name) + '</strong>';
+  return (
+    '<form class="session-compose" id="chat">' +
+    queueList(a, page === 'Conversations') +
+    '<div class="compose-target">' +
+    targets +
+    badge(a) +
+    '</div><div class="draft-files">' +
+    draftChips(key) +
+    '</div><div class="session-input"><button id="attach" type="button" title="Attach files or images" aria-label="Attach files or images">' +
+    clipIcon +
+    '</button><textarea id="message" enterkeyhint="send" aria-label="' +
+    esc(composerLabel) +
+    '" placeholder="' +
+    esc(composerLabel) +
+    '…">' +
+    esc(draft[key] || '') +
+    '</textarea><button ' +
+    (sending.has(key) || (!(draft[key] || '').trim() && !attachmentDrafts.get(key)?.length)
+      ? 'disabled'
+      : '') +
+    ' type="submit" class="send-turn" aria-label="' +
+    (pending ? 'Queue message' : 'Send message') +
+    '" title="' +
+    (pending ? 'Queue message' : 'Send message') +
+    '">' +
+    planeIcon +
+    '</button></div><div class="session-meta"><span>' +
+    esc(a.Model || a.Engine + ' default') +
+    '</span><span>Reasoning effort: ' +
+    esc(a.Effort || 'default') +
+    '</span>' +
+    (page === 'Agents' ? '' : '<span>' + esc(a.Context || 'Context unavailable') + '</span>') +
+    ' </div></form>'
+  );
+}
+function messageRow(e, index) {
+  const raw = sourceMessages.has(office.ID + '/' + index);
+  const question = e.QuestionID && office.Questions?.find((q) => q.ID === e.QuestionID);
+  return (
+    '<article class="session-message ' +
+    (e.From === 'You' ? 'outgoing' : 'incoming') +
+    '"><div class="session-byline"><strong>' +
+    esc(e.From) +
+    '</strong> → ' +
+    esc(e.To) +
+    ' · ' +
+    esc(new Date(e.Time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) +
+    '</div><div class="chat-bubble ' +
+    (raw ? 'is-source' : 'is-markdown') +
+    '" data-body="' +
+    index +
+    '"></div>' +
+    (e.Attachments || [])
+      .map(
+        (f) =>
+          '<button class="file-chip" data-download="' +
+          esc(f.id) +
+          '">' +
+          clipIcon +
+          esc(f.name) +
+          '</button>',
+      )
+      .join('') +
+    (e.RetryJob
+      ? '<p><strong>No work was dispatched.</strong> <button type="button" data-retry-decision="' +
+        index +
+        '">Retry original request</button></p>'
+      : '') +
+    '<div class="message-actions"><button data-format="' +
+    index +
+    '">' +
+    (raw ? 'Render Markdown' : 'View source') +
+    '</button>' +
+    (question
+      ? '<button data-session="' +
+        esc(question.AgentID) +
+        '">' +
+        esc(
+          question.State === 'open'
+            ? 'Needs You'
+            : question.State === 'review'
+              ? 'Orchestrator reviewing'
+              : question.Delivery === 'unconfirmed'
+                ? 'Delivery unconfirmed'
+                : question.Delivery
+                  ? 'Answer · ' + question.Delivery
+                  : question.State,
+        ) +
+        '</button>'
+      : '') +
+    (office.Tasks.some((t) => t.ID === e.TaskID)
+      ? '<button data-task="' +
+        esc(e.TaskID) +
+        '">' +
+        esc(office.Tasks.find((t) => t.ID === e.TaskID)?.Title || 'Task') +
+        '</button>'
+      : '') +
+    '</div></article>'
+  );
+}
+function transcript(a, all = false) {
+  const rows = office.Inbox.map((e, i) =>
+    all || e.AgentIDs?.includes(a.ID) ? messageRow(e, i) : '',
+  ).join('');
+  return (
+    '<div class="session-scroll" data-scroll="' +
+    esc(office.ID + '/' + (all ? 'inbox' : a.ID)) +
+    '">' +
+    (rows || '<div class="session-empty">Start a conversation with ' + esc(a.Name) + '.</div>') +
+    (office.Running && (all || office.Running.AgentID === a.ID)
+      ? '<div class="waiting-turn" role="status"><i></i>' +
+        esc(nameOf(office.Running.AgentID)) +
+        ' is working…</div>'
+      : '') +
+    '</div>'
+  );
+}
+let resizingHome = false;
+let homeObserver;
+function homePaneLimits(available) {
+  const min = Math.min(145, Math.round(available * 0.65));
+  const max = Math.max(min, available - Math.min(90, Math.round(available * 0.25)));
+  return { min, max };
+}
+function bindHomeDivider() {
+  const group = $('.home-panes'),
+    handle = $('#home-divider');
+  const key = 'captain-home-chat-height/' + office.ID;
+  let preferred = Number(localStorage.getItem(key)) || 0,
+    height = 0,
+    offset = 0;
+  function fit(requested) {
+    const available = Math.max(0, group.clientHeight - handle.offsetHeight);
+    const { min, max } = homePaneLimits(available);
+    height = Math.round(Math.max(min, Math.min(max, requested || Math.min(320, available * 0.32))));
+    group.style.setProperty('--chat-height', height + 'px');
+    handle.setAttribute('aria-valuemin', String(min));
+    handle.setAttribute('aria-valuemax', String(max));
+    handle.setAttribute('aria-valuenow', String(height));
+    handle.setAttribute('aria-valuetext', height + ' pixels for conversation');
+  }
+  function remember() {
+    preferred = height;
+    localStorage.setItem(key, String(height));
+  }
+  handle.onpointerdown = (e) => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    handle.focus({ preventScroll: true });
+    offset = group.getBoundingClientRect().bottom - e.clientY - height;
+    handle.setPointerCapture(e.pointerId);
+    resizingHome = true;
+  };
+  handle.onpointermove = (e) => {
+    if (!handle.hasPointerCapture(e.pointerId)) return;
+    fit(group.getBoundingClientRect().bottom - e.clientY - offset);
+  };
+  handle.onlostpointercapture = () => {
+    resizingHome = false;
+    remember();
+  };
+  handle.onkeydown = (e) => {
+    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const step = e.shiftKey ? 64 : 16;
+    fit(
+      e.key === 'Home'
+        ? 1
+        : e.key === 'End'
+          ? Infinity
+          : height + (e.key === 'ArrowUp' ? step : -step),
+    );
+    remember();
+  };
+  fit(preferred);
+  homeObserver = new ResizeObserver(() => {
+    if (!resizingHome) fit(preferred);
+  });
+  homeObserver.observe(group);
+}
+function render() {
+  homeObserver?.disconnect();
+  resizingHome = false;
+  const questionFocus = document.activeElement?.closest('.question-card')
+    ? document.activeElement
+    : null;
+  const dividerFocused = document.activeElement?.id === 'home-divider';
+  if (page === 'Session' && !office.Agents.some((a) => a.ID === sessionID)) page = 'Agents';
+  const oldScroll = $('.session-scroll');
+  if (oldScroll)
+    scrollPositions.set(
+      oldScroll.dataset.scroll,
+      oldScroll.scrollHeight - oldScroll.scrollTop - oldScroll.clientHeight < 40
+        ? Infinity
+        : oldScroll.scrollTop,
+    );
+  const focused = document.activeElement?.id === 'message',
+    selection = focused ? [$('#message').selectionStart, $('#message').selectionEnd] : null;
+  $('#page').textContent = page === 'Session' ? recipient().Name : page;
+  const searchFocus = document.activeElement?.matches('.roster-search')
+    ? {
+        id: document.activeElement.id,
+        start: document.activeElement.selectionStart,
+        end: document.activeElement.selectionEnd,
+      }
+    : null;
+  paintNavigation();
+  let html;
+  if (page === 'Home') {
+    const response = office.Inbox.findLastIndex(
+      (e) => e.To === 'You' && e.AgentIDs?.includes(office.Lead),
+    );
+    html =
+      title('Office home', office.Root) +
+      '<div class="home-panes"><div class="floor" id="home-floor"><div class="floorhead"><span class="avatar">⌗</span>Office floor<span class="micro">PLAN VIEW</span></div><div class="surface" aria-label="Empty office simulation"><div class="bounds"><i></i><i></i><i></i><i></i></div></div><div class="floorfoot"><span class="micro">' +
+      office.Agents.length +
+      ' AGENT' +
+      (office.Agents.length === 1 ? '' : 'S') +
+      '</span><span class="micro">' +
+      office.Tasks.filter((t) => t.Status === 'In-Progress').length +
+      ' IN PROGRESS</span></div></div>' +
+      '<div id="home-divider" role="separator" tabindex="0" aria-label="Orchestrator conversation height" aria-orientation="horizontal" aria-controls="home-conversation"></div>' +
+      '<section class="session home-chat" id="home-conversation"><div class="session-scroll" data-scroll="' +
+      esc(office.ID + '/home') +
+      '">' +
+      (response >= 0 ? messageRow(office.Inbox[response], response) : '') +
+      questionList(pendingQuestions()) +
+      '</div>' +
+      (pendingQuestions().length ? inboxFilter('needs') : '') +
+      composer() +
+      '</section></div>';
+  } else if (page === 'Tasks') {
+    html =
+      title(
+        'Task board',
+        office.Tasks.length + ' tasks in this office',
+        '<button class="primary" id="addTask">+ New task</button>',
+      ) +
+      '<div class="board">' +
+      stages
+        .map((s, i) => {
+          const items = office.Tasks.filter((t) => t.Status === s);
+          return (
+            '<section class="column"><h2><i style="--color:' +
+            colors[i] +
+            '"></i>' +
+            s +
+            '<span>' +
+            items.length +
+            '</span></h2>' +
+            items
+              .map(
+                (t) =>
+                  '<button class="task" data-task="' +
+                  esc(t.ID) +
+                  '"><b>' +
+                  esc(t.Title) +
+                  '</b><small>' +
+                  esc(nameOf(t.Assignee)) +
+                  (t.AutomationNotice ? ' · ⚑ ' + esc(t.AutomationNotice) : '') +
+                  '</small></button>' +
+                  questionList(pendingQuestions().filter((q) => q.TaskID === t.ID)),
+              )
+              .join('') +
+            '</section>'
+          );
+        })
+        .join('') +
+      '</div>';
+  } else if (page === 'Automations') {
+    html = automationPage();
+  } else if (page === 'Conversations') {
+    html =
+      title('Conversations', 'Office conversations in chronological order') +
+      '<section class="session">' +
+      '<div class="question-tabs" role="group" aria-label="Conversation filters">' +
+      inboxFilter('all') +
+      inboxFilter('needs') +
+      '</div>' +
+      (needsView
+        ? questionList(pendingQuestions()) ||
+          '<p class="session-empty">No questions awaiting your answer.</p>'
+        : transcript(recipient(), true) + questionList(pendingQuestions()) + composer()) +
+      '</section>';
+  } else if (page === 'Session') {
+    const a = recipient();
+    html =
+      title(
+        a.Name,
+        a.ID === office.Lead ? 'Office orchestrator' : 'Office agent',
+        '<button class="outline" data-page="Agents">All agents</button>',
+      ) +
+      '<section class="session">' +
+      sessionTitle(a) +
+      agentProfile(a) +
+      transcript(a) +
+      questionList(pendingQuestions(a.ID === office.Lead ? null : a)) +
+      composer() +
+      '</section>';
+  } else {
+    html =
+      title(
+        'Agents',
+        office.Agents.length + ' in this office',
+        '<button class="primary" id="addAgent">+ New agent</button>',
+      ) +
+      '<section id="agent-roster">' +
+      rosterSearch('roster') +
+      '<div class="roster-grid">' +
+      office.Agents.map((a) => rosterRow(a, false)).join('') +
+      '</div><p class="roster-empty" hidden>No matching agents</p></section>';
+  }
+  document.body.classList.toggle('home-open', page === 'Home');
+  $('#content').innerHTML = '<div class="wrap">' + html + '</div>';
+  const openById = new Map(pendingQuestions().map((q) => [q.ID, q]));
+  for (const slot of document.querySelectorAll('[data-answer-question]')) {
+    const q = openById.get(slot.dataset.answerQuestion);
+    OfficeQuestionCards.mount(
+      slot,
+      q,
+      nameOf(q.AgentID),
+      office.Tasks.find((t) => t.ID === q.TaskID)?.Title,
+      page === 'Conversations',
+      (Answers) => change({ Action: 'answer', OfficeID: q.OfficeID, ID: q.ID, Answers }),
+    );
+  }
+  if (questionFocus?.id) {
+    const next = document.getElementById(questionFocus.id);
+    next?.focus({ preventScroll: true });
+    if (next?.tagName === 'TEXTAREA')
+      next.setSelectionRange(questionFocus.selectionStart, questionFocus.selectionEnd);
+  }
+  if (page === 'Agents') bindSearch('roster', $('#agent-roster'));
+  if (searchFocus) {
+    const box = document.getElementById(searchFocus.id);
+    if (box) {
+      box.focus({ preventScroll: true });
+      box.setSelectionRange(searchFocus.start, searchFocus.end);
+    }
+  }
+  if (page === 'Home') {
+    bindHomeDivider();
+    if (dividerFocused) $('#home-divider').focus({ preventScroll: true });
+  }
+  document.querySelectorAll('[data-body]').forEach((node) => {
+    const i = Number(node.dataset.body),
+      text = office.Inbox[i].Text;
+    if (sourceMessages.has(office.ID + '/' + i)) node.textContent = text;
+    else Transcript.appendMessageText(node, text, true);
+  });
+  const scroll = $('.session-scroll');
+  if (scroll) {
+    const y = scrollPositions.get(scroll.dataset.scroll);
+    scroll.scrollTop = Number.isFinite(y) ? y : scroll.scrollHeight;
+  }
+  if ($('#recipient'))
+    $('#recipient').onchange = (e) => {
+      inboxRecipient = e.target.value;
+      render();
+    };
+  if ($('#message')) {
+    const a = recipient(),
+      oid = office.ID,
+      key = oid + '/' + a.ID,
+      input = $('#message');
+    input.oninput = (e) => {
+      draft[key] = e.target.value;
+      $('#chat .send-turn').disabled =
+        sending.has(key) || (!input.value.trim() && !attachmentDrafts.get(key)?.length);
+    };
+    if (focused) {
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(...selection);
+    }
+    const submit = () => $('#chat').requestSubmit();
+    input.onkeydown = (e) => composerKey(e, input, submit);
+    input.onbeforeinput = (e) => {
+      if (['insertParagraph', 'insertLineBreak'].includes(e.inputType) && !e.isComposing) {
+        e.preventDefault();
+        if (input.value.trim()) submit();
+      }
+    };
+    $('#attach').onclick = () => {
+      const picker = document.createElement('input');
+      picker.type = 'file';
+      picker.multiple = true;
+      picker.onchange = () => addFiles(key, picker.files);
+      picker.click();
+    };
+    input.onpaste = (event) => pasteIntoComposer(event, key, input);
+    $('#chat').ondragover = (e) => {
+      if (e.dataTransfer.types.includes('Files')) e.preventDefault();
+    };
+    $('#chat').ondrop = (e) => {
+      if (e.dataTransfer.files.length) {
+        e.preventDefault();
+        addFiles(key, e.dataTransfer.files);
+      }
+    };
+    for (const btn of document.querySelectorAll('[data-remove-file]'))
+      btn.onclick = () => {
+        const files = attachmentDrafts.get(key) || [];
+        const [removed] = files.splice(Number(btn.dataset.removeFile), 1);
+        if (removed?.preview) URL.revokeObjectURL(removed.preview);
+        render();
+      };
+    $('#chat').onsubmit = async (e) => {
+      e.preventDefault();
+      const original = input.value,
+        text = original.trim();
+      const staged = [...(attachmentDrafts.get(key) || [])];
+      if ((!text && !staged.length) || sending.has(key)) return;
+      sending.add(key);
+      const button = e.target.querySelector('.send-turn');
+      button.disabled = true;
+      try {
+        const attachments = await Promise.all(staged.map((x) => filePayload(x.file)));
+        await change({
+          Action: 'message',
+          OfficeID: oid,
+          AgentID: a.ID,
+          Text: text,
+          Attachments: attachments,
+        });
+        attachmentDrafts.set(
+          key,
+          (attachmentDrafts.get(key) || []).filter((f) => !staged.includes(f)),
+        );
+        for (const item of staged) if (item.preview) URL.revokeObjectURL(item.preview);
+        if (draft[key] === original) draft[key] = '';
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        sending.delete(key);
+        render();
+      }
+    };
+  }
+}
+function editTask(t = { Status: 'To-Do' }) {
+  const rev = office.Revision,
+    id = office.ID;
+  dialog(
+    t.ID ? 'Edit task' : 'New task',
+    field('Title', 'Title', t.Title, true) +
+      area('Brief', 'Work brief', t.Brief) +
+      select(
+        'Status',
+        'Status',
+        stages.map((s) => [s, s]),
+        t.Status,
+      ) +
+      select(
+        'Assignee',
+        'Assigned agent',
+        [['', 'Unassigned'], ...office.Agents.map((a) => [a.ID, a.Name])],
+        t.Assignee,
+      ) +
+      (t.ID ? '<button type="button" id="cancel-task">Cancel task…</button>' : ''),
+    'Save task',
+    (v) => change({ Action: 'task', OfficeID: id, Revision: rev, Task: { ...v, ID: t.ID || '' } }),
+  );
+  if (t.ID)
+    $('#cancel-task').onclick = () => {
+      $('#dialog').close();
+      dialog(
+        'Cancel ' + t.Title + '?',
+        '<p>This removes the task from the board and closes its pending questions.</p>',
+        'Cancel task',
+        () => change({ Action: 'cancelTask', OfficeID: id, Revision: rev, ID: t.ID }),
+      );
+    };
+}
+const roleTemplates = {
+  'Software Engineer': {
+    description:
+      'Implements and maintains software in the office repository. Turns an assigned brief into a working change that fits the existing codebase.',
+    goals:
+      'Meet the acceptance criteria with a focused change.\nVerify normal behavior and relevant edge cases.\nReport changed files, test results, and remaining risks to the orchestrator.',
+  },
+  'QA Engineer': {
+    description:
+      'Evaluates an assigned change from the user’s perspective. Investigates failures and supplies evidence the team can reproduce.',
+    goals:
+      'Map acceptance criteria and high-risk paths to test cases.\nRecord expected and actual behavior with reproduction steps.\nReport coverage, regressions, and release blockers to the orchestrator.',
+  },
+  'Product Manager': {
+    description:
+      'Clarifies the user problem and the outcome an assigned feature should deliver. Translates product decisions into a brief the orchestrator can assign.',
+    goals:
+      'Identify the target user, need, and success measure.\nDefine scope and testable acceptance criteria.\nPresent trade-offs and unresolved decisions to the orchestrator.',
+  },
+  'Graphic Designer': {
+    description:
+      'Creates visual assets for an assigned audience, message, and medium. Applies the project’s brand, typography, and production specifications.',
+    goals:
+      'Develop a visual direction that communicates the brief.\nDeliver editable artwork and exports at the required sizes.\nGive the orchestrator usage notes and flag missing assets or approvals.',
+  },
+  'Dev Ops': {
+    description:
+      'Maintains build, delivery, and runtime infrastructure within the assigned scope. Makes changes reproducible and operational outcomes observable.',
+    goals:
+      'Automate repeatable build and deployment steps.\nVerify health checks, recovery steps, and rollback instructions.\nReport verification evidence and request approval from the orchestrator before production changes.',
+  },
+  'UI/UX Designer': {
+    description:
+      'Designs how users move through an assigned workflow. Defines interface behavior, layout, and feedback across screen sizes and input methods.',
+    goals:
+      'Map the primary flow and its empty, loading, and error states.\nSpecify accessible interactions and responsive layouts.\nDeliver a prototype or annotated handoff and explain design decisions to the orchestrator.',
+  },
+};
+function agentProfile(a) {
+  return (
+    '<div class="agent-profile">' +
+    '<div><b>Workspace</b><p>' +
+    (a.Workspace === 'worktree'
+      ? 'Dedicated Git worktree' +
+        (a.WorkPath ? ' · ' + esc(a.WorkPath) : ' · created on first run')
+      : 'Shared office folder') +
+    '</p></div>' +
+    (a.Role ? '<strong>' + esc(a.Role) + '</strong>' : '') +
+    (a.Description ? '<div><b>Description</b><p>' + esc(a.Description) + '</p></div>' : '') +
+    (a.Goals ? '<div><b>Goals</b><p>' + esc(a.Goals) + '</p></div>' : '') +
+    '</div>'
+  );
+}
+async function editAgent(a = { Effort: 'medium' }) {
+  const id = office.ID,
+    rev = office.Revision;
+  dialog(
+    a.ID ? 'Edit agent' : 'New agent',
+    '<p id="discovering" role="status">Checking engines on the office host…</p>',
+    'Save agent',
+    () => {
+      throw Error('Engine discovery is still running.');
+    },
+  );
+  const loading = $('#discovering');
+  $('#submit').disabled = true;
+  try {
+    const engines = await api(null, '/api/engines');
+    if (!loading.isConnected || !$('#dialog').open || office.ID !== id) return;
+    const available = engines.map((e) => [e.engine, e.engine]);
+    available.push(['Custom', 'Other installed executable…']);
+    const missing = a.ID && !available.some(([key]) => key === a.Engine);
+    if (missing) available.unshift(['', 'Choose an installed engine']);
+    $('#fields').innerHTML =
+      (a.ID ? portrait(a) : '') +
+      field('Name', 'Name', a.Name, true) +
+      select(
+        'Workspace',
+        'Working folder',
+        [
+          ['shared', 'Shared office folder'],
+          ['worktree', 'Dedicated Git worktree'],
+        ],
+        a.Workspace || 'shared',
+      ) +
+      '<p class="sub">A dedicated worktree starts from the office HEAD on the first run. Later runs reuse its folder and branch.</p>' +
+      select(
+        'Role',
+        'Role template',
+        [['', 'Custom role'], ...Object.keys(roleTemplates).map((k) => [k, k])],
+        a.Role || '',
+      ) +
+      area('Description', 'Description', a.Description) +
+      area('Goals', 'Goals', a.Goals) +
+      select('Engine', 'AI engine', available, missing ? '' : a.Engine) +
+      '<div id="model-picker"></div>' +
+      field('Effort', 'Reasoning effort', a.Effort) +
+      '<div id="custom">' +
+      field('Command', 'Executable name or path on the host', a.Command) +
+      area('Args', 'Arguments (one per line)', (a.Args || []).join('\n')) +
+      '<p class="sub">Available placeholders: {model}, {effort}, {root}, {prompt}. The CLI also receives the prompt on stdin.</p></div>';
+    $('[name=Role]').onchange = (e) => {
+      const preset = roleTemplates[e.target.value];
+      if (preset) {
+        $('[name=Description]').value = preset.description;
+        $('[name=Goals]').value = preset.goals;
+      }
+    };
+    const engine = $('[name=Engine]');
+    const toggle = () => {
+      const custom = engine.value === 'Custom';
+      $('#custom').hidden = !custom;
+      $('[name=Command]').required = custom;
+      const current = engine.value === a.Engine ? a.Model || '' : '';
+      const models = engines.find((e) => e.engine === engine.value)?.models || [];
+      const options = [['', 'CLI default'], ...models.map((m) => [m.id, m.label])];
+      if (custom && current) options.push([current, current]);
+      const unavailable = Boolean(current && !options.some(([key]) => key === current));
+      $('#model-picker').innerHTML = select('Model', 'Model', options, current);
+      const model = $('[name=Model]');
+      if (unavailable) {
+        const hint = new Option('Saved model unavailable — choose a replacement', '', true, true);
+        hint.disabled = true;
+        model.prepend(hint);
+        model.selectedIndex = 0;
+      }
+      const ready = () =>
+        ($('#submit').disabled = !engine.value || model.selectedOptions[0]?.disabled);
+      model.onchange = ready;
+      ready();
+    };
+    engine.onchange = toggle;
+    toggle();
+    modalAction = (v) =>
+      change({
+        Action: 'agent',
+        OfficeID: id,
+        Revision: rev,
+        Agent: { ...v, ID: a.ID || '', Args: v.Args.split('\n').filter(Boolean) },
+      });
+  } catch (err) {
+    if (loading.isConnected)
+      loading.textContent = 'Could not read installed engines. ' + err.message;
+  }
+}
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  if (
+    btn.id === 'new-rule' ||
+    btn.dataset.ruleEdit ||
+    btn.dataset.ruleDelete ||
+    btn.dataset.ruleToggle
+  ) {
+    handleRuleClick(btn);
+    return;
+  }
+  if (btn.dataset.retryDecision !== undefined) {
+    btn.disabled = true;
+    change({ Action: 'retryDecision', ID: btn.dataset.retryDecision }).catch((error) => {
+      btn.disabled = false;
+      toast(error.message);
+    });
+    return;
+  }
+  if (btn.dataset.inboxMode) {
+    page = 'Conversations';
+    needsView = btn.dataset.inboxMode === 'needs';
+    render();
+    $('.question-tabs [aria-pressed="true"]').focus({ preventScroll: true });
+    return;
+  }
+  if (btn.dataset.download) {
+    const f = office.Inbox.flatMap((m) => m.Attachments || []).find(
+      (f) => f.id === btn.dataset.download,
+    );
+    if (f)
+      fetch('/api/attachment/' + encodeURIComponent(f.id), {
+        headers: { Authorization: 'Bearer ' + localStorage.getItem('captain-token') },
+      })
+        .then(async (r) => {
+          if (!r.ok) throw Error('Attachment unavailable.');
+          const url = URL.createObjectURL(await r.blob()),
+            link = document.createElement('a');
+          link.href = url;
+          link.download = f.name;
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+        })
+        .catch((e) => toast(e.message));
+  }
+  if (btn.id === 'toggle-roster') {
+    localStorage.setItem('captain-agent-tree/' + office.ID, expandedRoster() ? 'closed' : 'open');
+    paintNavigation();
+    $('#toggle-roster').focus({ preventScroll: true });
+    return;
+  }
+  if (btn.dataset.session) {
+    sessionID = btn.dataset.session;
+    page = 'Session';
+    revision = '';
+    update(offices);
+  }
+  if (btn.dataset.format !== undefined) {
+    const key = office.ID + '/' + btn.dataset.format;
+    if (sourceMessages.has(key)) sourceMessages.delete(key);
+    else sourceMessages.add(key);
+    render();
+  }
+  if (btn.dataset.withdraw) {
+    btn.disabled = true;
+    change({ Action: 'withdraw', ID: btn.dataset.withdraw }).catch((err) => {
+      btn.disabled = false;
+      toast(err.message);
+    });
+  }
+  if (btn.dataset.page) {
+    page = btn.dataset.page;
+    update(offices);
+  }
+  if (btn.id === 'addTask') editTask();
+  if (btn.dataset.task) editTask(office.Tasks.find((t) => t.ID === btn.dataset.task));
+  if (btn.id === 'addAgent') editAgent();
+  if (btn.dataset.edit) editAgent(office.Agents.find((a) => a.ID === btn.dataset.edit));
+  if (btn.dataset.delete) {
+    const key = btn.dataset.delete;
+    dialog(
+      'Delete ' + nameOf(key) + '?',
+      '<p>Tasks assigned to this agent will become unassigned.</p>',
+      'Delete agent',
+      () => change({ Action: 'delete', ID: key }),
+    );
+  }
+});
+function bindNavDivider() {
+  const divider = $('#nav-divider');
+  const key = 'captain-navigation-width';
+  let preferred = Number(localStorage.getItem(key)) || 224;
+  let width, grabOffset;
+  function fit(requested) {
+    const max = Math.max(200, Math.min(560, document.documentElement.clientWidth - 350));
+    width = Math.round(Math.max(200, Math.min(max, requested)));
+    document.body.style.setProperty('--nav-width', width + 'px');
+    divider.setAttribute('aria-valuemin', '200');
+    divider.setAttribute('aria-valuemax', String(max));
+    divider.setAttribute('aria-valuenow', String(width));
+    divider.setAttribute('aria-valuetext', width + ' pixels');
+  }
+  function remember() {
+    preferred = width;
+    localStorage.setItem(key, String(width));
+  }
+  divider.onpointerdown = (e) => {
+    if (!e.isPrimary || e.button !== 0) return;
+    e.preventDefault();
+    divider.focus({ preventScroll: true });
+    grabOffset = e.clientX - width;
+    divider.setPointerCapture(e.pointerId);
+  };
+  divider.onpointermove = (e) => {
+    if (divider.hasPointerCapture(e.pointerId)) fit(e.clientX - grabOffset);
+  };
+  divider.onlostpointercapture = remember;
+  divider.onkeydown = (e) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const step = e.shiftKey ? 64 : 16;
+    fit(
+      e.key === 'Home'
+        ? 200
+        : e.key === 'End'
+          ? Infinity
+          : width + (e.key === 'ArrowLeft' ? -step : step),
+    );
+    remember();
+  };
+  window.addEventListener('resize', () => fit(preferred));
+  fit(preferred);
+}
+document.addEventListener('DOMContentLoaded', bindNavDivider);
+connect().catch((err) => {
+  $('#content').textContent = err.message;
+});

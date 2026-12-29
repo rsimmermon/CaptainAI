@@ -1,0 +1,229 @@
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { createInterface } from 'node:readline';
+import type { Agent } from './office';
+import type { Attachment } from './attachments';
+import { launcher, localExecutable } from './catalog';
+import { codexContext } from './context';
+
+export type Runner = (
+  agent: Agent,
+  root: string,
+  prompt: string,
+  worker: boolean,
+  usage: (value: string) => void,
+  signal: AbortSignal,
+  activity: (message: string) => void,
+  files?: Attachment[],
+) => Promise<string>;
+
+export function commandFor(
+  a: Agent,
+  root: string,
+  prompt: string,
+  worker: boolean,
+  files: Attachment[] = [],
+) {
+  let executable: string, args: string[];
+  if (a.Engine === 'Claude') {
+    executable = 'claude';
+    args = [
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--permission-mode',
+      worker ? 'acceptEdits' : 'dontAsk',
+    ];
+    if (!worker) args.push('--tools', files.some((f) => !f.image) ? 'Read' : '');
+    const directories = new Set(files.filter((f) => !f.image).map((f) => dirname(f.path)));
+    for (const directory of directories) args.push('--add-dir', directory);
+    if (files.some((f) => f.image)) args.push('--input-format', 'stream-json');
+    if (a.Model) args.push('--model', a.Model);
+    if (a.Effort) args.push('--effort', a.Effort);
+  } else if (a.Engine === 'Codex') {
+    executable = 'codex';
+    args = [
+      'exec',
+      '--json',
+      '--skip-git-repo-check',
+      '--sandbox',
+      worker ? 'workspace-write' : 'read-only',
+    ];
+    if (a.Model) args.push('--model', a.Model);
+    if (a.Effort) args.push('-c', 'model_reasoning_effort=' + JSON.stringify(a.Effort));
+    for (const file of files) if (file.image) args.push('--image', file.path);
+    args.push('-');
+  } else {
+    const fields: Record<string, string> = { model: a.Model, effort: a.Effort, root, prompt };
+    executable = a.Command;
+    args = a.Args.map((v) =>
+      v.replace(/\{(model|effort|root|prompt)\}/g, (_, k: string) => fields[k]),
+    );
+  }
+  if (a.Engine === 'Custom') executable = localExecutable(executable, root) ?? executable;
+  else {
+    const cmd = launcher(a.Engine);
+    if (cmd) return { executable: cmd.executable, args: [...cmd.args, ...args] };
+  }
+  return { executable, args };
+}
+
+export const runAgent: Runner = (
+  agent,
+  root,
+  prompt,
+  worker,
+  onUsage,
+  signal,
+  activity,
+  files = [],
+) =>
+  new Promise((resolve, reject) => {
+    if (files.length)
+      prompt +=
+        '\n\nAttachments:\n' +
+        files.map((f) => JSON.stringify(f.name) + ' at ' + JSON.stringify(f.path)).join('\n');
+    const { executable, args } = commandFor(agent, root, prompt, worker, files);
+    const images = files.filter((f) => f.image);
+    const input =
+      agent.Engine === 'Claude' && images.length
+        ? JSON.stringify({
+            type: 'user',
+            message: {
+              role: 'user',
+              content: [
+                { type: 'text', text: prompt },
+                ...images.map((f) => ({
+                  type: 'image',
+                  source: {
+                    type: 'base64',
+                    media_type: f.image,
+                    data: readFileSync(f.path).toString('base64'),
+                  },
+                })),
+              ],
+            },
+          }) + '\n'
+        : prompt;
+    const child = spawn(executable, args, {
+      cwd: root,
+      windowsHide: true,
+      stdio: 'pipe',
+      shell: false,
+      signal,
+    });
+    const timeout = setTimeout(() => child.kill(), 30 * 60_000);
+    let thread = '';
+    const started = new Date();
+    const sample = () => {
+      if (thread) {
+        const value = codexContext(thread, started);
+        if (value) onUsage(value);
+      }
+    };
+    const monitor = agent.Engine === 'Codex' ? setInterval(sample, 2000) : undefined;
+    let reply = '',
+      raw = '',
+      stderr = '',
+      failure = '',
+      tokens = 0,
+      model = '';
+    const lines = createInterface({ input: child.stdout });
+    child.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk).slice(-4000);
+    });
+    child.on('error', (err) => {
+      clearInterval(monitor);
+      clearTimeout(timeout);
+      reject(err);
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+    lines.on('line', (line) => {
+      if (agent.Engine === 'Custom') {
+        raw += line + '\n';
+        if (raw.length > 8_000_000) {
+          failure = 'CLI response exceeded 8 MB.';
+          child.kill();
+        }
+        return;
+      }
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (agent.Engine === 'Claude') {
+        const msg = ev.message;
+        if (worker && ev.type === 'assistant' && Array.isArray(msg?.content)) {
+          for (const part of msg.content) {
+            if (part.type === 'text' && part.text) activity(String(part.text));
+            if (part.type === 'tool_use') activity('Using ' + String(part.name) + '.');
+          }
+        }
+        if (ev.type === 'assistant' && msg?.usage) {
+          const u = msg.usage;
+          tokens =
+            (u.input_tokens || 0) +
+            (u.cache_creation_input_tokens || 0) +
+            (u.cache_read_input_tokens || 0) +
+            (u.output_tokens || 0);
+          model = msg.model;
+          onUsage(tokens.toLocaleString('en-US') + ' tokens');
+        }
+        if (ev.type === 'result') {
+          reply = String(ev.result || '');
+          if (ev.is_error) failure = reply || 'Claude reported an error.';
+          const limit = ev.modelUsage?.[model]?.contextWindow;
+          if (limit && tokens)
+            onUsage(
+              tokens.toLocaleString('en-US') +
+                ' / ' +
+                Number(limit).toLocaleString('en-US') +
+                ' tokens',
+            );
+        }
+      } else {
+        if (ev.type === 'thread.started') thread = String(ev.thread_id || '');
+        if (ev.type === 'item.completed' && ev.item?.type === 'agent_message') {
+          reply = String(ev.item.text || '');
+          if (worker && reply) activity(reply);
+        }
+        if (worker && ev.type === 'item.started' && ev.item?.type === 'command_execution')
+          activity('Running ' + String(ev.item.command));
+        if (ev.type === 'error' || ev.type === 'turn.failed')
+          failure = String(ev.error?.message || ev.message || 'Codex reported an error.');
+        const info = ev.info || ev.payload?.info;
+        if (info?.last_token_usage && info.model_context_window)
+          onUsage(
+            info.last_token_usage.total_tokens + ' / ' + info.model_context_window + ' tokens',
+          );
+      }
+    });
+    child.on('close', (code) => {
+      clearTimeout(timeout);
+      clearInterval(monitor);
+      sample();
+      if (code !== 0 || failure) {
+        reject(Error(failure || stderr.trim() || 'CLI exited with code ' + code));
+        return;
+      }
+      if (agent.Engine === 'Custom') {
+        reply = raw.trim();
+        try {
+          const envelope = JSON.parse(raw);
+          if (typeof envelope.output === 'string') {
+            reply = envelope.output;
+            if (typeof envelope.context === 'string') onUsage(envelope.context);
+          }
+        } catch {
+          /* Text output is supported. */
+        }
+      }
+      if (reply.trim()) resolve(reply);
+      else reject(Error('CLI returned no final message.'));
+    });
+  });

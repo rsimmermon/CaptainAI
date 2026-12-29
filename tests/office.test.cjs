@@ -1,0 +1,1133 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { startHost } = require('../dist/host');
+const { commandFor } = require('../dist/runner');
+
+test('paired operator drives a custom worker through the board and Inbox', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-test-'));
+  const repo = path.join(dir, 'repo');
+  fs.mkdirSync(repo);
+  const script = path.join(dir, 'adapter.cjs');
+  fs.writeFileSync(
+    script,
+    `
+    let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{
+      if(input.startsWith('Perform this assignment')){
+        require('fs').writeFileSync('result.txt','complete');
+        console.log(JSON.stringify({output:'Work completed.',context:'128 / 4096 tokens'}));return;
+      }
+      const snapshot=JSON.parse(input.slice(input.indexOf('\\n{')+1));
+      const worker=snapshot.agents.find(a=>a.Name==='Builder');
+      if(!snapshot.board.length)console.log(JSON.stringify({Reply:'Assigned.',Dispatch:true,Task:{Title:'Create result',Brief:'Write result.txt',Status:'To-Do',Assignee:worker.ID}}));
+      else console.log(JSON.stringify({Reply:'Reviewed.',Task:{...snapshot.board[0],Status:'Done'}}));
+    });
+  `,
+  );
+  // The deterministic runner exercises the same persisted queue and HTTP API.
+  // CAPTAIN_TEST_CLI=1 additionally exercises process launch and stdio.
+  const fixture = async (agent, root, prompt, worker, usage) => {
+    if (worker) {
+      assert.match(prompt, /Check the output file/);
+      assert.match(prompt, /Owns build changes/);
+      fs.writeFileSync(path.join(root, 'result.txt'), 'complete');
+      usage('128 / 4096 tokens');
+      return 'Work completed.';
+    }
+    const snapshot = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1));
+    return snapshot.board.length
+      ? JSON.stringify({ Reply: 'Reviewed.', Task: { ...snapshot.board[0], Status: 'Done' } })
+      : JSON.stringify({
+          Reply: 'Assigned.',
+          Dispatch: true,
+          Task: {
+            Title: 'Create result',
+            Brief: 'Write result.txt',
+            Status: 'To-Do',
+            Assignee: snapshot.agents.find((a) => a.Name === 'Builder').ID,
+          },
+        });
+  };
+  const h = await startHost(
+    { dir, root: repo, port: 0 },
+    process.env.CAPTAIN_TEST_CLI === '1' ? undefined : fixture,
+  );
+  t.after(() => h.close());
+  const url = new URL(h.url),
+    admin = url.hash.slice('#desktop='.length);
+  const api = (route, token, data) =>
+    fetch(url.origin + '/api/' + route, {
+      method: data ? 'POST' : 'GET',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: data ? JSON.stringify(data) : undefined,
+    });
+  assert.equal((await api('state', '')).status, 401);
+  const { code } = await (await api('pair', admin, {})).json();
+  const { token } = await (await api('redeem', '', { code })).json();
+  assert.equal((await api('redeem', '', { code })).status, 401);
+  let [o] = await (await api('state', token)).json();
+  async function edit(change) {
+    const res = await api('change', token, { OfficeID: o.ID, Revision: o.Revision, ...change });
+    assert.equal(res.status, 200);
+    [o] = await res.json();
+  }
+  assert.equal(
+    (
+      await api('change', token, {
+        OfficeID: o.ID,
+        Revision: o.Revision,
+        Action: 'delete',
+        ID: o.Lead,
+      })
+    ).status,
+    400,
+  );
+  const config = {
+    Engine: 'Custom',
+    Command: process.execPath,
+    Args: [script],
+    Model: 'test',
+    Effort: 'low',
+  };
+  await edit({ Action: 'agent', Agent: { ...config, ID: o.Lead, Name: 'Captain' } });
+  await edit({
+    Action: 'agent',
+    Agent: {
+      ...config,
+      Name: 'Builder',
+      Role: 'Software Engineer',
+      Description: 'Owns build changes',
+      Goals: 'Check the output file',
+    },
+  });
+  await edit({ Action: 'message', AgentID: o.Agents[1].ID, Text: 'Create the result file.' });
+  for (let i = 0; i < 200; i++) {
+    [o] = await (await api('state', admin)).json();
+    if (o.Tasks[0]?.Status === 'Done' && !o.Running) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(o.Tasks[0]?.Status, 'Done', JSON.stringify(o.Inbox.at(-1)));
+  assert.equal(fs.readFileSync(path.join(repo, 'result.txt'), 'utf8'), 'complete');
+  assert.equal(o.Agents[1].Context, '128 / 4096 tokens');
+  assert.ok(
+    o.Inbox.some((e) => e.From === 'Builder' && e.To === 'Captain' && e.Text === 'Work completed.'),
+  );
+  assert.equal(o.Inbox.at(-1).Text, 'Reviewed.');
+  const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'offices.json')))[0];
+  assert.deepEqual(persisted.Tasks, o.Tasks);
+  assert.equal(persisted.Agents[1].Goals, 'Check the output file');
+  const other = path.join(dir, 'other');
+  fs.mkdirSync(other);
+  await edit({ Action: 'office', Name: 'Second office', Root: other });
+  const list = await (await api('state', admin)).json();
+  assert.equal(list[1].Tasks.length, 0);
+  assert.equal(list[1].Agents.length, 1);
+});
+test('CLI presets preserve model and effort as individual arguments', () => {
+  for (const Engine of ['Claude', 'Codex']) {
+    const cmd = commandFor({ Engine, Model: 'model-x', Effort: 'high' }, '.', 'prompt', true);
+    assert.ok(cmd.args.includes('model-x'));
+    assert.ok(cmd.args.some((v) => v.includes('high')));
+  }
+});
+
+test('follow-ups wait in FIFO order, can be withdrawn, and stay attached to a renamed agent', async (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-queue-'));
+  const calls = [];
+  let release;
+  const first = new Promise((resolve) => {
+    release = resolve;
+  });
+  const runner = async (agent, root, prompt) => {
+    calls.push(agent.ID);
+    if (calls.length === 1) {
+      await first;
+      return JSON.stringify({ Reply: 'First complete' });
+    }
+    return JSON.stringify({
+      Reply: '## Response\n' + JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1)).trigger.Brief,
+    });
+  };
+  const host = new Offices(dir, dir, runner);
+  t.after(() => {
+    host.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const o = host.list[0];
+  const send = (c) => host.change({ OfficeID: o.ID, Revision: o.Revision, ...c });
+  send({ Action: 'agent', Agent: { Engine: 'Claude', Name: 'Reviewer' } });
+  const worker = o.Agents[1].ID;
+  send({ Action: 'message', Text: 'Start' });
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const text of ['One', 'Cancel', 'Two'])
+    send({ Action: 'message', AgentID: worker, Text: text });
+  assert.equal(o.Running.AgentID, o.Lead);
+  assert.equal(o.Queue.length, 3);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'offices.json')))[0].Queue, o.Queue);
+  send({ Action: 'withdraw', ID: o.Queue[1].MessageID });
+  release();
+  for (let i = 0; i < 20 && (o.Running || o.Queue.length); i++)
+    await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [o.Lead, o.Lead, o.Lead]);
+  assert.ok(
+    o.Inbox.filter((m) => m.From === 'You' && m.AgentIDs?.includes(worker)).every(
+      (m) => m.To === o.Agents[0].Name,
+    ),
+  );
+  assert.deepEqual(
+    o.Inbox.filter((m) => m.AgentIDs?.includes(worker)).map((m) => m.Text),
+    ['One', '## Response\nOne', 'Two', '## Response\nTwo'],
+  );
+  send({ Action: 'agent', Agent: { ...o.Agents[1], Name: 'Renamed reviewer' } });
+  assert.equal(o.Inbox.filter((m) => m.AgentIDs?.includes(worker)).length, 4);
+  assert.equal(o.Running, null);
+});
+
+test('Sertum Markdown renderer emits structured output and treats raw HTML as text', () => {
+  const vm = require('node:vm');
+  class Element {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+    }
+    append(...nodes) {
+      this.children.push(...nodes);
+    }
+    appendChild(node) {
+      this.append(node);
+      return node;
+    }
+    set textContent(text) {
+      this.children = [text];
+    }
+    get textContent() {
+      return this.children.map((c) => (typeof c === 'string' ? c : c.textContent)).join('');
+    }
+  }
+  const doc = { createElement: (tag) => new Element(tag), createTextNode: (text) => text };
+  const env = { document: doc };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../dist/markdown.js'), 'utf8'), env);
+  const root = new Element('div');
+  env.Transcript.appendMessageText(
+    root,
+    '## Heading\n\n**bold** and `inline`\n\n| Name | Value |\n| --- | --- |\n| A | 2 |\n\n```js\nconst x = 1;\n```\n\n<img src=x onerror=alert(1)>',
+    true,
+  );
+  const tags = [];
+  function walk(n) {
+    if (typeof n === 'object') {
+      tags.push(n.tag);
+      n.children.forEach(walk);
+    }
+  }
+  walk(root);
+  for (const tag of ['h2', 'strong', 'code', 'table', 'td', 'pre'])
+    assert.ok(tags.includes(tag), tag);
+  assert.ok(root.textContent.includes('<img src=x onerror=alert(1)>'));
+  assert.ok(!tags.includes('img'));
+});
+
+test('composer Enter submits text and modified Enter replaces the selection with a newline', () => {
+  const vm = require('node:vm');
+  const context = {
+    URLSearchParams,
+    location: { hash: '' },
+    document: { querySelector: () => ({}), addEventListener() {} },
+    localStorage: { getItem: () => null },
+    fetch: () => new Promise(() => {}),
+    Event,
+    setInterval: () => {},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), context);
+  const key = (mods = {}, value = 'abc') => {
+    let sent = 0,
+      prevented = false,
+      changed = false;
+    const input = {
+      value,
+      selectionStart: 1,
+      selectionEnd: 2,
+      setRangeText(s, a, b) {
+        this.value = this.value.slice(0, a) + s + this.value.slice(b);
+      },
+      dispatchEvent() {
+        changed = true;
+      },
+    };
+    context.composerKey(
+      {
+        key: 'Enter',
+        preventDefault() {
+          prevented = true;
+        },
+        ...mods,
+      },
+      input,
+      () => sent++,
+    );
+    return { sent, prevented, changed, value: input.value };
+  };
+  for (const mod of ['shiftKey', 'ctrlKey', 'metaKey'])
+    assert.deepEqual(key({ [mod]: true }), {
+      sent: 0,
+      prevented: true,
+      changed: true,
+      value: 'a\nc',
+    });
+  assert.equal(key().sent, 1);
+  assert.equal(key({}, '  ').sent, 0);
+  assert.equal(key({ isComposing: true }).prevented, false);
+});
+test('queued uploads reach the agent and transcript as the original bytes', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-upload-'));
+  const png = fs.readFileSync(path.join(__dirname, '../web/icon-192.png'));
+  const doc = Buffer.alloc(1024 * 1024 + 3, 65);
+  const seen = [];
+  const host = await startHost(
+    { dir, root: dir, port: 0 },
+    async (a, root, prompt, worker, usage, signal, activity, files) => {
+      seen.push(...files);
+      return JSON.stringify({ Reply: 'Received.' });
+    },
+  );
+  t.after(() => host.close());
+  const url = new URL(host.url),
+    headers = { Authorization: 'Bearer ' + url.hash.slice(9), 'Content-Type': 'application/json' };
+  const [office] = await (await fetch(url.origin + '/api/state', { headers })).json();
+  const send = async (Attachments) =>
+    fetch(url.origin + '/api/change', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ OfficeID: office.ID, Action: 'message', Text: '', Attachments }),
+    });
+  assert.equal((await send([{ name: 'bad', data: '?' }])).status, 400);
+  const posted = await send([
+    { name: 'pasted screenshot.png', data: png.toString('base64') },
+    { name: 'notes.txt', data: doc.toString('base64') },
+  ]);
+  assert.equal(posted.status, 200);
+  for (let i = 0; i < 15 && !seen.length; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].image, 'image/png');
+  for (const [index, expected] of [png, doc].entries()) {
+    const file = seen[index];
+    assert.deepEqual(fs.readFileSync(file.path), expected);
+    const download = url.origin + '/api/attachment/' + file.id;
+    assert.equal((await fetch(download)).status, 401);
+    const response = await fetch(download, { headers });
+    assert.equal(response.status, 200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), expected);
+  }
+  const state = JSON.parse(fs.readFileSync(path.join(dir, 'offices.json')));
+  assert.deepEqual(
+    state[0].Inbox.find((x) => x.Attachments?.length).Attachments.map((f) => f.name),
+    ['pasted screenshot.png', 'notes.txt'],
+  );
+  const args = commandFor({ Engine: 'Codex' }, dir, 'describe', false, seen).args;
+  assert.equal(args[args.indexOf('--image') + 1], seen[0].path);
+  assert.ok(
+    commandFor({ Engine: 'Claude' }, dir, 'describe', false, seen).args.includes('--input-format'),
+  );
+});
+
+test('clipboard paste prioritizes the bitmap and leaves browser text editing native', async () => {
+  const vm = require('node:vm');
+  const input = {
+    id: 'message',
+    value: 'before old after',
+    selectionStart: 7,
+    selectionEnd: 10,
+    setSelectionRange(a, b) {
+      this.selectionStart = a;
+      this.selectionEnd = b;
+    },
+    setRangeText(value, a, b) {
+      this.value = this.value.slice(0, a) + value + this.value.slice(b);
+    },
+    dispatchEvent() {},
+  };
+  const document = {
+    activeElement: input,
+    querySelector: () => input,
+    addEventListener() {},
+    execCommand() {
+      return false;
+    },
+  };
+  const ctx = {
+    window: {},
+    document,
+    Event,
+    URLSearchParams,
+    location: { hash: '' },
+    localStorage: { getItem: () => null },
+    fetch: () => new Promise(() => {}),
+    setInterval: () => {},
+    File: require('node:buffer').File,
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  vm.runInNewContext(
+    "office={ID:'o',Lead:'a',Agents:[{ID:'a'}]}; addFiles=(key,files)=>globalThis.staged={key,files}",
+    ctx,
+  );
+  const image = { name: 'screenshot.png', type: 'image/png' };
+  function event(files = [], text = 'some text') {
+    return {
+      isTrusted: true,
+      preventDefault() {
+        this.prevented = true;
+      },
+      clipboardData: { files, items: [], types: ['text/plain'], getData: () => text },
+    };
+  }
+  const mixed = event([image], 'https://example.test/image.png');
+  ctx.pasteIntoComposer(mixed, 'o/a', input);
+  assert.equal(mixed.prevented, true);
+  assert.equal(ctx.staged.files[0], image);
+  assert.equal(input.value, 'before old after');
+  const plain = event();
+  ctx.pasteIntoComposer(plain, 'o/a', input);
+  assert.equal(plain.prevented, undefined);
+  ctx.window.captainClipboard = { imageForPaste: async () => null };
+  await ctx.pasteIntoComposer(event([], 'two\nlines'), 'o/a', input);
+  assert.equal(input.value, 'before two\nlines after');
+  ctx.window.captainClipboard.imageForPaste = async () => ({
+    type: 'image/png',
+    bytes: Uint8Array.of(1, 2, 3),
+  });
+  await ctx.pasteIntoComposer(event([], 'image caption'), 'o/a', input);
+  assert.equal(ctx.staged.files[0].type, 'image/png');
+  assert.equal(ctx.staged.files[0].size, 3);
+  assert.equal(input.value, 'before two\nlines after');
+  input.selectionEnd = 10;
+  assert.equal(ctx.selectingConversation(), true);
+  document.activeElement = null;
+  ctx.window.getSelection = () => ({
+    isCollapsed: false,
+    anchorNode: { nodeType: 3, parentElement: { closest: () => ({}) } },
+  });
+  assert.equal(ctx.selectingConversation(), true);
+  ctx.window.getSelection = () => ({ isCollapsed: true });
+  assert.equal(ctx.selectingConversation(), false);
+});
+
+test('Home divider adjusts, remembers the office split, and fits a resized viewport', () => {
+  const vm = require('node:vm');
+  let panelHeight, resize;
+  const group = {
+    clientHeight: 720,
+    getBoundingClientRect: () => ({ bottom: 800 }),
+    style: {
+      setProperty: (_, v) => {
+        panelHeight = parseInt(v);
+      },
+    },
+  };
+  const handle = {
+    offsetHeight: 18,
+    focus() {},
+    setPointerCapture(id) {
+      this.captured = id;
+    },
+    hasPointerCapture(id) {
+      return this.captured === id;
+    },
+    setAttribute() {},
+  };
+  const storage = new Map();
+  const context = {
+    URLSearchParams,
+    location: { hash: '' },
+    document: {
+      querySelector: (q) => (q === '.home-panes' ? group : q === '#home-divider' ? handle : {}),
+      addEventListener() {},
+    },
+    localStorage: { getItem: (k) => storage.get(k), setItem: (k, v) => storage.set(k, v) },
+    fetch: () => new Promise(() => {}),
+    setInterval() {},
+    ResizeObserver: class {
+      constructor(cb) {
+        resize = cb;
+      }
+      observe() {}
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), context);
+  vm.runInNewContext("office={ID:'test'};bindHomeDivider()", context);
+  const original = panelHeight;
+  handle.onpointerdown({ button: 0, isPrimary: true, clientY: 800 - original - 9, pointerId: 1 });
+  handle.onpointermove({ pointerId: 1, clientY: 800 - original - 69 });
+  assert.equal(panelHeight, original + 60);
+  handle.onlostpointercapture();
+  context.bindHomeDivider();
+  assert.equal(panelHeight, original + 60);
+  handle.onkeydown({ key: 'ArrowDown', preventDefault() {} });
+  assert.equal(panelHeight, original + 44);
+  group.clientHeight = 140;
+  resize();
+  assert.ok(panelHeight > 0 && panelHeight < group.clientHeight - handle.offsetHeight);
+  group.clientHeight = 720;
+  resize();
+  assert.equal(panelHeight, original + 44);
+});
+
+test('agent cards and navigation share status and measured context percentages', () => {
+  const vm = require('node:vm');
+  const ctx = {
+    URLSearchParams,
+    location: { hash: '' },
+    document: { querySelector: () => ({}), addEventListener() {} },
+    localStorage: { getItem: () => null },
+    fetch: () => new Promise(() => {}),
+    setInterval() {},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  const a = {
+    ID: 'a',
+    Name: 'Reviewer',
+    Model: 'test',
+    Engine: 'Codex',
+    Context: '19,197 / 258,400 tokens',
+  };
+  const o = { Lead: 'lead', Agents: [a], Running: null, Tasks: [], Queue: [], Inbox: [] };
+  ctx.fixture = o;
+  vm.runInNewContext('office=fixture', ctx);
+  for (const [reading, pct] of [
+    [a.Context, 7],
+    ['0 / 8192 tokens', 0],
+    ['57%', 57],
+    ['18,000 tokens', null],
+    ['0 / 0 tokens', null],
+    ['', null],
+  ])
+    assert.equal(ctx.contextPercent(reading), pct);
+  assert.equal(ctx.agentStatus(a), 'Idle');
+  a.LastTurnEndedAt = Date.now() - 16 * 60_000;
+  assert.equal(ctx.agentStatus(a), 'Sleeping');
+  o.Queue.push({ AgentID: 'a' });
+  assert.equal(ctx.agentStatus(a), 'Queued');
+  o.Tasks.push({
+    ID: 'ticket',
+    Assignee: 'a',
+    Title: 'Verify the guide',
+    Status: 'Needs-Input',
+    Brief: 'Which release?',
+  });
+  for (const compact of [true, false]) {
+    const row = ctx.rosterRow(a, compact);
+    assert.match(row, /Needs You/);
+    assert.match(row, /aria-valuenow="7"/);
+    assert.match(row, /Verify the guide/);
+    assert.doesNotMatch(row, /258,400/);
+  }
+  o.Running = { AgentID: 'a' };
+  assert.equal(ctx.agentStatus(a), 'Working');
+});
+
+test('Agents navigation and disclosure act independently of the saved rail width', () => {
+  const vm = require('node:vm'),
+    values = new Map(),
+    listeners = {};
+  let width;
+  const divider = {
+    setAttribute() {},
+    focus() {},
+    setPointerCapture(id) {
+      this.pointer = id;
+    },
+    hasPointerCapture(id) {
+      return id === this.pointer;
+    },
+  };
+  const ctx = {
+    location: { hash: '' },
+    URLSearchParams,
+    fetch: () => new Promise(() => {}),
+    setInterval() {},
+    window: { addEventListener() {} },
+    localStorage: { getItem: (k) => values.get(k), setItem: (k, v) => values.set(k, v) },
+    document: {
+      documentElement: { clientWidth: 1100 },
+      body: {
+        style: {
+          setProperty: (k, v) => {
+            width = v;
+          },
+        },
+      },
+      querySelector: (s) => (s === '#nav-divider' ? divider : { focus() {} }),
+      addEventListener: (k, f) => (listeners[k] = f),
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  vm.runInNewContext("office={ID:'o'}; paintNavigation=()=>{}; update=()=>{};", ctx);
+  ctx.bindNavDivider();
+  divider.onpointerdown({
+    isPrimary: true,
+    button: 0,
+    pointerId: 1,
+    clientX: 226,
+    preventDefault() {},
+  });
+  divider.onpointermove({ pointerId: 1, clientX: 322 });
+  divider.onlostpointercapture();
+  assert.equal(width, '320px');
+  const click = (btn) => listeners.click({ target: { closest: () => btn } });
+  click({ id: 'toggle-roster', dataset: {} });
+  assert.equal(vm.runInNewContext('page', ctx), 'Home');
+  assert.equal(values.get('captain-agent-tree/o'), 'open');
+  click({ dataset: { page: 'Agents' } });
+  assert.equal(vm.runInNewContext('page', ctx), 'Agents');
+  click({ id: 'toggle-roster', dataset: {} });
+  click({ dataset: { page: 'Tasks' } });
+  click({ dataset: { page: 'Agents' } });
+  assert.equal(values.get('captain-agent-tree/o'), 'closed');
+  ctx.bindNavDivider();
+  assert.equal(width, '320px');
+});
+
+test('worker clarification escalates, survives restart, and resumes once for two devices', async (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-answer-'));
+  const turns = [];
+  const runner = async (agent, root, prompt, worker) => {
+    turns.push({ agent: agent.ID, prompt });
+    if (prompt.startsWith('Review this clarification')) return '{"Escalate":true}';
+    if (prompt.includes('Resume from these checkpoints')) return 'Completed from checkpoint.';
+    if (worker)
+      return JSON.stringify({
+        Question: {
+          kind: 'clarification',
+          checkpoint: 'Build prepared',
+          requestId: 'req1',
+          items: [
+            {
+              id: 'target',
+              question: 'Which release?',
+              options: [{ id: 'next', label: 'Next release' }],
+            },
+          ],
+        },
+      });
+    return '{"Reply":"Reviewed"}';
+  };
+  let host = new Offices(dir, dir, runner);
+  t.after(() => host.stop());
+  let o = host.list[0];
+  const edit = (values) => host.change({ OfficeID: o.ID, Revision: o.Revision, ...values });
+  edit({ Action: 'agent', Agent: { Name: 'Builder', Engine: 'Codex' } });
+  const worker = o.Agents[1].ID;
+  edit({ Action: 'task', Task: { Title: 'Build', Status: 'In-Progress', Assignee: worker } });
+  const task = o.Tasks[0].ID;
+  o.Queue.push({ Kind: 'work', AgentID: worker, TaskID: task, Brief: 'Build release', Depth: 0 });
+  const until = async (fn) => {
+    for (let i = 0; i < 200 && !fn(); i++) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(fn());
+  };
+  await until(() => o.Questions[0]?.State === 'open' && !o.Running);
+  const id = o.Questions[0].ID;
+  assert.equal(o.Tasks[0].Status, 'Needs-Input');
+  edit({ Action: 'message', AgentID: o.Lead, Text: 'Review other work' });
+  await until(() => !o.Queue.length && !o.Running);
+  assert.equal(o.Questions[0].State, 'open');
+  assert.throws(() => edit({ Action: 'answer', ID: id, Answers: [] }));
+  const response = {
+    Action: 'answer',
+    Revision: -1,
+    ID: id,
+    Answers: [{ id: 'target', choices: ['next'], text: '' }],
+  };
+  edit(response);
+  edit(response);
+  assert.throws(() =>
+    edit({ ...response, Answers: [{ id: 'target', choices: [], text: 'Different release' }] }),
+  );
+  assert.equal(o.Queue.length, 1);
+  host.stop();
+  host = new Offices(dir, dir, runner);
+  o = host.list[0];
+  await until(() => o.Questions[0].Delivery === 'delivered' && !o.Running && !o.Queue.length);
+  const resumed = turns.filter((turn) => turn.prompt.includes('Resume from these checkpoints'));
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].agent, worker);
+  assert.match(resumed[0].prompt, /Build prepared/);
+  assert.equal(o.Inbox.filter((m) => m.QuestionID === id && m.From === 'You').length, 1);
+  assert.equal(o.Tasks[0].Status, 'In-Progress');
+});
+
+test('permission cards require a scoped choice and cancellation closes pending input', async (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-permission-'));
+  const host = new Offices(dir, dir, async () =>
+    JSON.stringify({
+      Question: {
+        kind: 'permission',
+        blocking: false,
+        items: [{ id: 'action', question: 'Publish the draft?' }],
+      },
+    }),
+  );
+  t.after(() => host.stop());
+  const o = host.list[0];
+  const edit = (v) => host.change({ OfficeID: o.ID, Revision: o.Revision, ...v });
+  edit({ Action: 'task', Task: { Title: 'Draft', Status: 'To-Do', Assignee: o.Lead } });
+  for (let i = 0; i < 100 && !o.Questions.length; i++) await new Promise((r) => setTimeout(r, 5));
+  const q = o.Questions[0];
+  assert.equal(q.State, 'open');
+  assert.equal(q.blocking, true);
+  assert.throws(() =>
+    edit({ Action: 'answer', ID: q.ID, Answers: [{ id: 'action', choices: [], text: 'okay' }] }),
+  );
+  edit({ Action: 'cancelTask', ID: q.TaskID });
+  assert.equal(q.State, 'cancelled');
+  assert.throws(() =>
+    edit({
+      Action: 'answer',
+      ID: q.ID,
+      Answers: [{ id: 'action', choices: ['approve'], text: '' }],
+    }),
+  );
+  assert.equal(o.Queue.length, 0);
+});
+
+test('agent catalog endpoint scopes choices to the host and rejects unavailable configurations', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-catalog-'));
+  const h = await startHost({ dir, root: dir, port: 0 });
+  t.after(() => h.close());
+  const url = new URL(h.url);
+  const headers = {
+    Authorization: 'Bearer ' + url.hash.slice('#desktop='.length),
+    'Content-Type': 'application/json',
+  };
+  assert.equal((await fetch(url.origin + '/api/engines')).status, 401);
+  const catalog = await (await fetch(url.origin + '/api/engines', { headers })).json();
+  for (const engine of catalog) {
+    assert.ok(['Codex', 'Claude'].includes(engine.engine));
+    assert.ok(engine.models.every((m) => typeof m.id === 'string' && typeof m.label === 'string'));
+  }
+  const [office] = await (await fetch(url.origin + '/api/state', { headers })).json();
+  const save = (Agent) =>
+    fetch(url.origin + '/api/change', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        Action: 'agent',
+        Agent,
+        OfficeID: office.ID,
+        Revision: office.Revision,
+      }),
+    });
+  const badModel = await save({
+    Name: 'Unavailable',
+    Engine: 'Codex',
+    Model: 'absent-model-329ac',
+  });
+  assert.equal(badModel.status, 400);
+  const badCommand = await save({
+    Name: 'Unavailable',
+    Engine: 'Custom',
+    Command: path.join(dir, 'absent-command'),
+  });
+  assert.equal(badCommand.status, 400);
+  const custom = await save({ Name: 'Local adapter', Engine: 'Custom', Command: process.execPath });
+  assert.equal(custom.status, 200);
+  const cardScript = await fetch(url.origin + '/question-card.js');
+  assert.equal(cardScript.status, 200);
+  assert.match(await cardScript.text(), /OfficeQuestionCards/);
+});
+
+test('open questions can be answered in place across office views', async () => {
+  const vm = require('node:vm');
+  const content = {},
+    mounted = [],
+    changes = [];
+  const ctx = {
+    URLSearchParams,
+    location: { hash: '' },
+    localStorage: { getItem: () => null },
+    fetch: () => new Promise(() => {}),
+    document: {
+      querySelector: (s) => (s === '#content' ? content : {}),
+      addEventListener() {},
+      body: { classList: { toggle() {} } },
+      querySelectorAll: (s) =>
+        s === '[data-answer-question]'
+          ? [...content.innerHTML.matchAll(/data-answer-question="([^"]+)"/g)].map((m) => ({
+              dataset: { answerQuestion: m[1] },
+            }))
+          : [],
+    },
+    OfficeQuestionCards: {
+      mount: (slot, q, agent, task, link, send) => mounted.push({ id: q.ID, send }),
+    },
+    changes,
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  vm.runInNewContext(
+    `office={ID:'office',Lead:'lead',Agents:[{ID:'lead',Name:'Lead'},{ID:'worker',Name:'Builder'}],
+    Tasks:[{ID:'ticket',Title:'Build',Assignee:'worker',Status:'Needs-Input'}],Queue:[],Inbox:[],
+    Questions:[['chat','','lead','open'],['work','ticket','worker','open'],['old','ticket','worker','answered']].map(([ID,TaskID,AgentID,State])=>({ID,TaskID,AgentID,State,OfficeID:'office',items:[{question:ID}]}))};
+    paintNavigation=bindSearch=bindHomeDivider=()=>{};
+    change=async v=>changes.push(v);
+    `,
+    ctx,
+  );
+  const nodes = { '#content': content, '#page': {} };
+  ctx.document.querySelector = (s) => nodes[s] || null;
+  for (const [mode, expected] of [
+    ['Home', ['chat', 'work']],
+    ['Tasks', ['work']],
+    ['Conversations', ['chat', 'work']],
+    ['Needs', ['chat', 'work']],
+    ['Agents', ['chat', 'work']],
+    ['Session', ['work']],
+  ]) {
+    mounted.length = 0;
+    ctx.mode = mode;
+    vm.runInNewContext(
+      "needsView=mode==='Needs';page=needsView?'Conversations':mode;sessionID='worker';render()",
+      ctx,
+    );
+    assert.deepEqual(
+      mounted.map((m) => m.id),
+      expected,
+      mode,
+    );
+    if (mode === 'Conversations' || mode === 'Needs') {
+      assert.ok(
+        content.innerHTML.includes(
+          'data-inbox-mode="all" aria-pressed="' + (mode === 'Conversations') + '"',
+        ),
+      );
+      assert.ok(
+        content.innerHTML.includes(
+          'data-inbox-mode="needs" aria-pressed="' + (mode === 'Needs') + '"',
+        ),
+      );
+    }
+    const values = [{ id: 'item', text: 'Yes', choices: [] }];
+    await mounted[0].send(values);
+    const action = changes.at(-1);
+    assert.equal(action.Action, 'answer');
+    assert.equal(action.ID, expected[0]);
+    assert.equal(action.OfficeID, 'office');
+    assert.equal(action.Answers, values);
+  }
+});
+
+test('malformed dispatch is corrected before one worker starts; an exhausted request can be retried', async (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-dispatch-'));
+  let workerID,
+    attempts = 0,
+    runs = 0,
+    recover = false;
+  const host = new Offices(dir, dir, async (agent, root, prompt, work) => {
+    if (work) {
+      runs++;
+      assert.equal(agent.ID, workerID);
+      return 'Verified.';
+    }
+    const { trigger } = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1));
+    if (trigger.TaskID) return '{"Reply":"Reviewed."}';
+    attempts++;
+    if (!recover)
+      return trigger.Correction
+        ? '{"Reply":"Assigned","Task":{"Title":"Verify checkout","Assignee":"aa6988"},"Dispatch":true}'
+        : '{"Task":{"Assignee":"aa6988"?},"Dispatch":true}';
+    return JSON.stringify({
+      Reply: 'Assigned.',
+      Dispatch: true,
+      Task: { Title: 'Verify checkout', Brief: 'Check main', Assignee: workerID },
+    });
+  });
+  t.after(() => host.stop());
+  const o = host.list[0];
+  const edit = (v) => host.change({ OfficeID: o.ID, Revision: o.Revision, ...v });
+  const drain = async () => {
+    for (let i = 0; i < 40 && (o.Running || o.Queue.length); i++)
+      await new Promise((r) => setImmediate(r));
+  };
+  edit({ Action: 'agent', Agent: { Engine: 'Codex', Name: 'Matt Z' } });
+  workerID = o.Agents[1].ID;
+  edit({ Action: 'message', Text: 'Verify main' });
+  await drain();
+  assert.equal(attempts, 2);
+  assert.equal(o.Tasks.length, 0);
+  assert.equal(runs, 0);
+  const failure = o.Inbox.at(-1);
+  assert.match(failure.Text, /No work was dispatched/);
+  assert.equal(failure.RetryJob.Brief, 'Verify main');
+  recover = true;
+  const retry = { Action: 'retryDecision', ID: String(o.Inbox.length - 1) };
+  edit(retry);
+  assert.throws(() => edit(retry));
+  await drain();
+  assert.equal(o.Tasks.length, 1);
+  assert.equal(runs, 1);
+});
+
+test('dedicated checkouts retain edits, isolate agents, and reject a changed branch', async (t) => {
+  const { agentWorktree } = require('../dist/worktree');
+  const { execFileSync } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-worktrees-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let call = 0;
+  // File-backed stdout also works on Windows hosts that restrict child-process pipes.
+  function git(cwd, ...args) {
+    const output = path.join(dir, 'git-' + call++);
+    const fd = fs.openSync(output, 'w');
+    try {
+      execFileSync('git', ['-C', cwd, ...args], {
+        stdio: ['ignore', fd, 'inherit'],
+        windowsHide: true,
+      });
+    } finally {
+      fs.closeSync(fd);
+    }
+    return fs.readFileSync(output, 'utf8').trimEnd();
+  }
+  const repo = path.join(dir, 'project');
+  fs.mkdirSync(repo);
+  git(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'brief.txt'), 'shared');
+  git(repo, 'add', 'brief.txt');
+  git(
+    repo,
+    '-c',
+    'user.name=Fixture',
+    '-c',
+    'user.email=test@example.invalid',
+    '-c',
+    'commit.gpgSign=false',
+    'commit',
+    '-qm',
+    'Base',
+  );
+  const first = await agentWorktree(repo, 'office', 'worker-one', git);
+  const other = await agentWorktree(repo, 'office', 'worker-two', git);
+  fs.writeFileSync(path.join(first.cwd, 'brief.txt'), 'local changes');
+  assert.deepEqual(await agentWorktree(repo, 'office', 'worker-one', git), first);
+  assert.equal(fs.readFileSync(path.join(first.cwd, 'brief.txt'), 'utf8'), 'local changes');
+  assert.equal(fs.readFileSync(path.join(other.cwd, 'brief.txt'), 'utf8'), 'shared');
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+  assert.equal(git(repo, 'symbolic-ref', '--short', 'HEAD'), 'main');
+  git(first.cwd, 'switch', '-qc', 'changed-by-user');
+  await assert.rejects(
+    agentWorktree(repo, 'office', 'worker-one', git),
+    /registered agent worktree/,
+  );
+});
+
+test('agent workspace mode and portrait persist through edits and restarts', (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-profile-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const host = new Offices(dir, dir);
+  const office = host.list[0];
+  const edit = (agent) =>
+    host.change({ Action: 'agent', OfficeID: office.ID, Revision: office.Revision, Agent: agent });
+  edit({ Engine: 'Codex', Name: 'Builder', Workspace: 'worktree' });
+  const builder = office.Agents[1],
+    portrait = builder.Avatar;
+  assert.notEqual(portrait, office.Agents[0].Avatar);
+  edit({ ...builder, Name: 'Renamed' });
+  host.stop();
+  const reopened = new Offices(dir, dir);
+  const stored = reopened.list[0].Agents[1];
+  assert.equal(stored.Workspace, 'worktree');
+  assert.equal(stored.Avatar, portrait);
+  assert.equal(reopened.list[0].Agents[0].Workspace, 'shared');
+  reopened.stop();
+});
+
+test('weekly schedules honor the saved time zone across daylight-saving gaps and repeats', () => {
+  const { nextTime } = require('../dist/automations');
+  const next = (time, after) =>
+    new Date(
+      nextTime(
+        { When: 'weekly', Zone: 'America/Chicago', Days: [0], Time: time },
+        Date.parse(after),
+      ),
+    ).toISOString();
+  assert.equal(next('02:30', '2026-03-07T00:00Z'), '2026-03-15T07:30:00.000Z');
+  assert.equal(next('01:30', '2026-10-31T00:00Z'), '2026-11-01T06:30:00.000Z');
+  assert.equal(next('01:30', '2026-11-01T06:30Z'), '2026-11-08T07:30:00.000Z');
+});
+
+test('schedules catch up once after restart; preview and skipped conditions run without a model', async (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-rules-'));
+  const calls = [];
+  const runner = async (...args) => {
+    calls.push(args);
+    return '{"Reply":"OK"}';
+  };
+  let h = new Offices(dir, dir, runner);
+  t.after(() => {
+    h.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  let o = h.list[0];
+  const edit = (v) => h.change({ OfficeID: o.ID, Revision: o.Revision, ...v });
+  const input = {
+    Name: 'Morning check',
+    When: 'interval',
+    Enabled: true,
+    Minutes: 5,
+    Message: 'Check main',
+    Action: 'notify',
+    NoOpenTitle: 'release',
+  };
+  const revision = o.Revision;
+  assert.match(h.preview(o.ID, input).message, /Would post/);
+  assert.equal(o.Revision, revision);
+  edit({ Action: 'saveRule', Rule: input });
+  const file = path.join(dir, 'offices.json');
+  h.stop();
+  const state = JSON.parse(fs.readFileSync(file));
+  state[0].Automations[0].Next = Date.now() - 2 * 3600000;
+  fs.writeFileSync(file, JSON.stringify(state));
+  h = new Offices(dir, dir, runner);
+  o = h.list[0];
+  const r = o.Automations[0];
+  assert.equal(r.History.filter((x) => x.Outcome === 'Missed schedule').length, 1);
+  assert.equal(o.Inbox.filter((m) => m.From === 'Automation').length, 1);
+  h.tick();
+  assert.equal(o.Inbox.filter((m) => m.From === 'Automation').length, 1);
+  edit({ Action: 'task', Task: { Title: 'Release QA', Status: 'To-Do' } });
+  assert.match(h.preview(o.ID, input).message, /Would skip/);
+  h.tick(r.Next);
+  assert.equal(r.History[0].Outcome, 'Skipped');
+  edit({ Action: 'saveRule', ID: r.ID, Rule: { ...input, Enabled: false } });
+  assert.equal(r.Next, 0);
+  assert.equal(calls.length, 0);
+});
+
+test('report instructions attach to the scheduled worker review and task completion fires once', async (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-hooks-'));
+  const calls = [];
+  const h = new Offices(dir, dir, async (agent, _, prompt, worker) => {
+    calls.push({ agent: agent.ID, worker, prompt });
+    if (worker) return '{"Report":"Fixed and tested","ChangedFiles":["src/worker.ts"]}';
+    const s = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1));
+    if (!s.board.length)
+      return JSON.stringify({
+        Task: { Title: 'Fix worker', Brief: 'Fix it', Assignee: s.agents[1].ID },
+        Dispatch: true,
+      });
+    assert.match(s.trigger.AutomationNotes.join(' '), /Request QA/);
+    return JSON.stringify({ Task: { ...s.board[0], Status: 'Done' }, Reply: 'Complete' });
+  });
+  t.after(() => {
+    h.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const o = h.list[0],
+    edit = (v) => h.change({ OfficeID: o.ID, Revision: o.Revision, ...v });
+  edit({ Action: 'agent', Agent: { Name: 'Jeremy', Engine: 'Codex' } });
+  const rule = (Name, When, extra) =>
+    edit({
+      Action: 'saveRule',
+      Rule: { Name, When, Message: Name, Enabled: true, Action: 'notify', ...extra },
+    });
+  rule('Audit prompt', 'prompt');
+  rule('Request QA', 'report', { Action: 'review', ChangedFiles: true, Agent: o.Agents[1].ID });
+  rule('Completion notice', 'done');
+  edit({ Action: 'message', Text: 'Fix worker' });
+  for (let i = 0; i < 30 && (o.Queue.length || o.Running); i++)
+    await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 3);
+  assert.equal(o.Tasks[0].Status, 'Done');
+  assert.equal(o.Tasks[0].AutomationNotice, 'Completion notice');
+  assert.deepEqual(
+    o.Automations.map((r) => r.History.map((x) => x.Outcome)),
+    [['Posted'], ['Reviewed'], ['Posted']],
+  );
+});
+
+test('blocked reminders fire once per blocked period and turn rules avoid self-triggering', async (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-blocked-'));
+  let calls = 0;
+  const h = new Offices(dir, dir, async () => {
+    calls++;
+    return '{"Reply":"OK"}';
+  });
+  t.after(() => {
+    h.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const o = h.list[0],
+    edit = (v) => h.change({ OfficeID: o.ID, Revision: o.Revision, ...v });
+  for (const [When, Action] of [
+    ['turn', 'review'],
+    ['blocked', 'notify'],
+  ])
+    edit({
+      Action: 'saveRule',
+      Rule: { Name: When, When, Action, Minutes: 2, Message: 'Check status', Enabled: true },
+    });
+  edit({ Action: 'task', Task: { Title: 'Waiting', Status: 'Blocked' } });
+  const t0 = o.Tasks[0].BlockedSince;
+  h.tick(t0 + 119999);
+  assert.equal(o.Automations[1].History.length, 0);
+  h.tick(t0 + 120000);
+  h.tick(t0 + 130000);
+  assert.equal(o.Automations[1].History.length, 1);
+  for (let i = 0; i < 20 && (o.Queue.length || o.Running); i++)
+    await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 2);
+  assert.equal(o.Automations[0].History[0].Outcome, 'Reviewed');
+});
+
+test('paired phone can preview, save, pause and delete a rule in one office', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-rule-api-'));
+  const h = await startHost({ dir, root: dir, port: 0 }, async () => '{"Reply":"Reviewed"}');
+  t.after(() => {
+    h.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const url = new URL(h.url);
+  const request = (route, token, data) =>
+    fetch(url.origin + '/api/' + route, {
+      method: data ? 'POST' : 'GET',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: data ? JSON.stringify(data) : undefined,
+    });
+  const { code } = await (await request('pair', url.hash.slice(9), {})).json();
+  const { token } = await (await request('redeem', '', { code })).json();
+  let [o] = await (await request('state', token)).json();
+  const Rule = {
+    Name: 'Weekly review',
+    When: 'weekly',
+    Days: [1, 3, 5],
+    Time: '08:00',
+    Zone: 'America/Chicago',
+    Message: 'Review the board',
+    Enabled: true,
+    Action: 'review',
+  };
+  assert.equal((await request('automation-preview', '', { OfficeID: o.ID, Rule })).status, 401);
+  const preview = await (
+    await request('automation-preview', token, { OfficeID: o.ID, Rule })
+  ).json();
+  assert.match(preview.message, /Would send to the orchestrator/);
+  assert.ok(preview.next > Date.now());
+  async function edit(values) {
+    const res = await request('change', token, { OfficeID: o.ID, Revision: o.Revision, ...values });
+    assert.equal(res.status, 200);
+    [o] = await res.json();
+  }
+  await edit({ Action: 'saveRule', Rule });
+  const id = o.Automations[0].ID;
+  await edit({ Action: 'saveRule', ID: id, Rule: { ...Rule, Enabled: false } });
+  assert.equal(o.Automations[0].Next, 0);
+  await edit({ Action: 'deleteRule', ID: id });
+  assert.deepEqual(o.Automations, []);
+  assert.match(await (await fetch(url.origin + '/automations.js')).text(), /function ruleEditor/);
+});

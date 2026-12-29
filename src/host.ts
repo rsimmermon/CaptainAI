@@ -1,0 +1,236 @@
+import { randomBytes } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createTLS } from 'node:https';
+import { readFileSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { resolve, join } from 'node:path';
+import { discoverEngines } from './catalog';
+import { Offices } from './office';
+import type { Runner } from './runner';
+
+const web = resolve(__dirname, '../web');
+const files: Record<string, string> = {
+  'agent-portraits.png': 'image/png',
+  'icon-192.png': 'image/png',
+  'icon-512.png': 'image/png',
+  'index.html': 'text/html',
+  'style.css': 'text/css',
+  'question-card.js': 'text/javascript',
+  'automations.js': 'text/javascript',
+  'app.js': 'text/javascript',
+  'markdown.js': 'text/javascript',
+  'katex.min.js': 'text/javascript',
+  'chat.css': 'text/css',
+  'mark.svg': 'image/svg+xml',
+  'manifest.webmanifest': 'application/manifest+json',
+};
+const secret = () => randomBytes(32).toString('hex');
+async function body(req: IncomingMessage, limit = 1_048_576) {
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw Error('Request too large.');
+    parts.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(parts).toString());
+}
+export interface HostOptions {
+  dir: string;
+  root: string;
+  address?: string;
+  port?: number;
+  cert?: string;
+  key?: string;
+}
+export async function startHost(options: HostOptions, runner?: Runner) {
+  const address = options.address || '127.0.0.1',
+    tls = Boolean(options.cert && options.key);
+  if (!tls && !['127.0.0.1', '::1', 'localhost'].includes(address))
+    throw Error('Set CAPTAIN_CERT and CAPTAIN_KEY for remote HTTPS access.');
+  const admin = secret(),
+    devices = new Set<string>(),
+    keys = new Map<string, number>();
+  let offices: Offices;
+  let catalog: ReturnType<typeof discoverEngines> | undefined;
+  let refreshed = 0;
+  function getCatalog() {
+    if (!catalog || Date.now() - refreshed > 30000) {
+      refreshed = Date.now();
+      catalog = discoverEngines();
+    }
+    return catalog;
+  }
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
+    const path = req.url?.split('?')[0] || '/';
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    );
+    try {
+      if (path.startsWith('/api/')) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'application/json');
+        if (path === '/api/redeem' && req.method === 'POST') {
+          const { code } = await body(req),
+            expiry = keys.get(code);
+          keys.delete(code);
+          if (!expiry || expiry < Date.now()) {
+            res.writeHead(401).end('Pairing link has expired. Create a new link from the desktop.');
+            return;
+          }
+          const token = secret();
+          devices.add(token);
+          res.end(JSON.stringify({ token }));
+          return;
+        }
+        const token = req.headers.authorization?.replace(/^Bearer /, '') || '';
+        if (token !== admin && !devices.has(token)) {
+          res.writeHead(401).end('Open the pairing link from your desktop.');
+          return;
+        }
+        if (path === '/api/engines' && req.method === 'GET') {
+          res.end(JSON.stringify(await getCatalog()));
+          return;
+        }
+        if (path.startsWith('/api/attachment/') && req.method === 'GET') {
+          const id = path.slice('/api/attachment/'.length);
+          const file = offices.list
+            .flatMap((o) => o.Inbox)
+            .flatMap((m) => m.Attachments ?? [])
+            .find((f) => f.id === id);
+          if (!file) {
+            res.writeHead(404).end();
+            return;
+          }
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Content-Disposition', 'attachment');
+          res.end(readFileSync(file.path));
+          return;
+        }
+        if (path === '/api/pair' && req.method === 'POST' && token === admin) {
+          for (const [code, expiry] of keys) if (expiry < Date.now()) keys.delete(code);
+          const code = secret();
+          keys.set(code, Date.now() + 300_000);
+          res.end(JSON.stringify({ code, origin: process.env.CAPTAIN_PUBLIC_URL || '' }));
+          return;
+        }
+        if (path === '/api/automation-preview' && req.method === 'POST') {
+          const v = await body(req);
+          res.end(
+            JSON.stringify(offices.preview(v.OfficeID, v.Rule, v.TaskID, v.AgentID, v.Files)),
+          );
+          return;
+        }
+        if (path === '/api/change' && req.method === 'POST') {
+          const action = await body(req, 34 * 1024 * 1024);
+          if (action.Action === 'agent' && action.Agent?.Engine !== 'Custom') {
+            const engine = (await getCatalog()).find((e) => e.engine === action.Agent?.Engine);
+            if (
+              !engine ||
+              (action.Agent.Model && !engine.models.some((m) => m.id === action.Agent.Model))
+            )
+              throw Error('Choose an engine and model available on the office host.');
+          }
+          offices.change(action);
+        } else if (path !== '/api/state' || req.method !== 'GET') {
+          res.writeHead(404).end();
+          return;
+        }
+        res.end(JSON.stringify(offices.list));
+        return;
+      }
+      const name = path === '/' ? 'index.html' : path.slice(1);
+      if (req.method !== 'GET' || !Object.hasOwn(files, name)) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', files[name] + '; charset=utf-8');
+      res.end(
+        readFileSync(
+          join(['markdown.js', 'question-card.js'].includes(name) ? __dirname : web, name),
+        ),
+      );
+    } catch (error) {
+      res.writeHead(400).end(error instanceof Error ? error.message : 'Invalid request.');
+    }
+  };
+  const server = tls
+    ? createTLS({ cert: readFileSync(options.cert!), key: readFileSync(options.key!) }, handler)
+    : createServer(handler);
+  mkdirSync(options.dir, { recursive: true, mode: 0o700 });
+  const lock = join(options.dir, 'host.lock');
+  function lockState() {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const pid = Number(readFileSync(lock, 'utf8'));
+      if (!Number.isSafeInteger(pid) || pid <= 0) throw Error('Invalid host lock: ' + lock);
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+          unlinkSync(lock);
+          writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
+          return;
+        }
+      }
+      throw Error('Another host is using this office data folder.');
+    }
+  }
+  lockState();
+  const unlock = () => {
+    try {
+      if (readFileSync(lock, 'utf8') === String(process.pid)) unlinkSync(lock);
+    } catch {}
+  };
+  process.once('exit', unlock);
+  try {
+    await new Promise<void>((ok, fail) => {
+      server.once('error', fail);
+      server.listen(options.port ?? 7411, address, ok);
+    });
+    offices = new Offices(options.dir, options.root, runner);
+  } catch (e) {
+    server.close();
+    unlock();
+    throw e;
+  }
+  const bound = server.address();
+  if (!bound || typeof bound === 'string') throw Error('Host did not start.');
+  const local = address === '0.0.0.0' ? '127.0.0.1' : address === '::' ? '::1' : address;
+  const origin =
+    (tls ? 'https' : 'http') +
+    '://' +
+    (local.includes(':') ? '[' + local + ']' : local) +
+    ':' +
+    bound.port;
+  return {
+    url: origin + '/#desktop=' + admin,
+    close: () => {
+      offices.stop();
+      server.close();
+      server.closeAllConnections();
+    },
+  };
+}
+export function config(dir: string, root: string): HostOptions {
+  return {
+    dir: process.env.CAPTAIN_DATA || dir,
+    root,
+    address: process.env.CAPTAIN_LISTEN,
+    port: Number(process.env.CAPTAIN_PORT || 7411),
+    cert: process.env.CAPTAIN_CERT,
+    key: process.env.CAPTAIN_KEY,
+  };
+}
+if (require.main === module)
+  startHost(config(join(homedir(), '.captainai'), process.cwd()))
+    .then((h) => console.log('Open the private desktop link:\n' + h.url))
+    .catch((e) => {
+      console.error(e.message);
+      process.exitCode = 1;
+    });
