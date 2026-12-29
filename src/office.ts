@@ -135,6 +135,7 @@ interface Change {
   Text?: string;
   Root?: string;
   Name?: string;
+  ConfirmName?: string;
   Agent?: Agent;
   Lead?: Partial<Agent>;
   Task?: Task;
@@ -669,6 +670,9 @@ export class Offices {
       else delete t.BlockedSince;
     }
     o.Revision++;
+    this.persist();
+  }
+  private persist() {
     writeFileSync(this.path + '.tmp', JSON.stringify(this.list), { mode: 0o600 });
     renameSync(this.path + '.tmp', this.path);
   }
@@ -676,9 +680,12 @@ export class Offices {
     if (c.Action === 'office') {
       const name = required(c.Name, 'an office name'),
         path = required(c.Root, 'a repo folder');
-      if (!isAbsolute(path) || !statSync(path).isDirectory())
-        throw Error('Choose an existing absolute repo folder.');
-      const root = realpathSync(path);
+      if (!isAbsolute(path)) throw Error('Choose an existing absolute project folder.');
+      let root: string;
+      try {
+        if (!statSync(path).isDirectory()) throw Error('Not a directory.');
+        root = realpathSync(path);
+      } catch { throw Error('Choose an existing absolute project folder.'); }
       if (this.list.some((o) => o.Root === root))
         throw Error('An office already uses this repo folder.');
       const setup = c.Lead;
@@ -686,12 +693,16 @@ export class Offices {
         throw Error('Choose an orchestrator engine.');
       if (setup.Engine === 'Custom' && !localExecutable(required(setup.Command, 'an executable'), root))
         throw Error('Choose an executable installed on the office host.');
+      if (setup.Avatar !== undefined && (!Number.isInteger(setup.Avatar) || setup.Avatar < 0 || setup.Avatar >= 16))
+        throw Error('Choose an avatar from the available portraits.');
       const lead: Agent = {
         ID: randomUUID(),
         Name: required(setup.Name, 'an orchestrator name'),
-        ...orchestratorProfile,
+        Role: String(setup.Role || orchestratorProfile.Role).trim(),
+        Description: String(setup.Description || orchestratorProfile.Description).trim(),
+        Goals: String(setup.Goals || orchestratorProfile.Goals).trim(),
         Workspace: 'shared',
-        Avatar: chooseAvatar([]),
+        Avatar: setup.Avatar ?? chooseAvatar([]),
         Engine: setup.Engine!,
         Model: String(setup.Model || ''),
         Effort: String(setup.Effort || ''),
@@ -722,8 +733,29 @@ export class Offices {
     if (!o) throw Error('Office no longer exists.');
     if (!['message', 'withdraw', 'answer'].includes(c.Action) && o.Revision !== c.Revision)
       throw Error('The office changed. Reopen this form to apply your edit.');
+    if (c.Action === 'deleteOffice') {
+      if (o.Running) throw Error('Wait for the current office run to finish before deleting it.');
+      if (c.ConfirmName !== o.Name) throw Error('Type the office name exactly to confirm deletion.');
+      const index = this.list.indexOf(o);
+      this.list.splice(index, 1);
+      try { this.persist(); }
+      catch (err) { this.list.splice(index, 0, o); throw err; }
+      for (const a of o.Agents)
+        for (const suffix of ['/work', '/office']) {
+          releaseSession(o.ID + '/' + a.ID + suffix);
+          releaseClaude(o.ID + '/' + a.ID + suffix);
+        }
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(o.ID))
+        rmSync(join(dirname(this.path), 'attachments', o.ID), { recursive: true, force: true });
+      return;
+    }
     const lead = o.Agents.find((a) => a.ID === o.Lead)!;
     switch (c.Action) {
+      case 'renameOffice': {
+        o.Name = required(c.Name, 'an office name');
+        event(o, 'You', 'Office', 'Renamed office to ' + o.Name + '.');
+        break;
+      }
       case 'saveRule': {
         const old = o.Automations.find((r) => r.ID === c.ID);
         if (c.ID && !old) throw Error('Rule no longer exists.');

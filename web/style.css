@@ -689,9 +689,13 @@ dialog textarea {
 }
 
 .office-menu-list { display: grid; gap: 8px; margin: 12px 0; }
-.office-setup { max-width: 560px; }
+.office-setup { max-width: 680px; }
 .office-setup .office-menu-list { margin-top: 24px; }
-.office-setup .office-menu-list button { text-align: left; }
 .office-setup .office-menu-list small { display: block; margin-top: 4px; overflow-wrap: anywhere; }
+.office-card { border: 1px solid var(--line); background: white; border-radius: 10px; padding: 16px; display: grid; gap: 12px; }
+.office-card strong { margin-right: 10px; }
+.office-card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0 4px; }
+.office-card-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+#fields .setup-back { margin: 14px 0 4px; }
 #fields h3 { margin: 22px 0 8px; }
 .floor-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

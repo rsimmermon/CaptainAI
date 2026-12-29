@@ -67,8 +67,8 @@ function update(list) {
   offices = list;
   office = list.find((o) => o.ID === localStorage.getItem('captain-office'));
   $('#connection').textContent = 'Host connected';
-  if (!office) {
-    const next = 'choose:' + list.map((o) => o.ID + ':' + o.Name).join('|');
+  if (!office || page === 'Offices') {
+    const next = 'choose:' + list.map((o) => o.ID + ':' + o.Name + ':' + o.Revision + ':' + Boolean(o.Running)).join('|');
     if (next !== revision) {
       revision = next;
       renderOfficeChooser();
@@ -123,6 +123,9 @@ async function change(values) {
   if (values.Action === 'office') {
     localStorage.setItem('captain-office', result.at(-1).ID);
     page = 'Home';
+  } else if (values.Action === 'deleteOffice' && localStorage.getItem('captain-office') === values.OfficeID) {
+    localStorage.removeItem('captain-office');
+    page = 'Offices';
   }
   update(result);
 }
@@ -139,13 +142,13 @@ $('#close').onclick = () => $('#dialog').close();
 $('#form').onsubmit = async (e) => {
   e.preventDefault();
   $('#submit').disabled = true;
+  const action = modalAction;
   try {
-    await modalAction(Object.fromEntries(new FormData(e.target)));
-    $('#dialog').close();
+    if (await action(Object.fromEntries(new FormData(e.target))) !== false) $('#dialog').close();
   } catch (err) {
     $('#formerror').textContent = err.message;
   } finally {
-    $('#submit').disabled = false;
+    if (modalAction === action) $('#submit').disabled = false;
   }
 };
 const field = (name, label, value = '', required = false) =>
@@ -183,96 +186,150 @@ function select(name, label, options, value) {
   );
 }
 function openOfficeMenu() {
-  if (!office) return renderOfficeChooser();
-  dialog('Offices', '<div class="office-menu-list">' + offices.map(o =>
-    '<button type="button" class="outline" data-office-option="' + esc(o.ID) + '">' + esc(o.Name) + '</button>'
-  ).join('') + '<button type="button" data-office-option="+">+ New office</button>' +
-    '<button type="button" data-office-option="properties">Office properties…</button></div>', 'Done', () => {});
+  page = 'Offices';
+  revision = '';
+  update(offices);
 }
 function renderOfficeChooser() {
+  homeObserver?.disconnect();
+  resizingHome = false;
   $('#crumb').textContent = 'Workspace';
   $('#page').textContent = 'Offices';
   $('#nav').innerHTML = '';
   $('#content').innerHTML = '<div class="wrap office-setup"><h1>' +
-    (offices.length ? 'Choose an office' : 'Set up your first office') + '</h1>' +
+    (offices.length ? 'Manage offices' : 'Set up your first office') + '</h1>' +
     '<p class="sub">' + (offices.length
-      ? 'Choose an existing office or open a new one.'
-      : 'Choose a repository folder and configure its orchestrator to get started.') + '</p>' +
+      ? 'Open an office, change its name or orchestrator, or remove an office you no longer need.'
+      : 'Choose a project folder, configure an orchestrator, and name your office.') + '</p>' +
     '<div class="office-menu-list">' + offices.map((o) =>
-      '<button type="button" class="outline" data-office-option="' + esc(o.ID) + '">' +
-      esc(o.Name) + '<small>' + esc(o.Root) + '</small></button>').join('') +
+      '<div class="office-card"><div><strong>' + esc(o.Name) + '</strong>' +
+      (o.ID === office?.ID ? '<span class="micro">OPEN</span>' : '') +
+      '<small>' + esc(o.Root) + '</small></div><div class="office-card-actions">' +
+      '<button type="button" class="outline" data-office-option="' + esc(o.ID) + '">Open</button>' +
+      '<button type="button" class="outline" data-office-properties="' + esc(o.ID) + '">Properties</button>' +
+      '<button type="button" class="outline" data-office-remove="' + esc(o.ID) + '"' +
+      (o.Running ? ' disabled title="Wait for the current run to finish"' : '') + '>Delete</button>' +
+      '</div></div>').join('') +
     '<button type="button" class="primary" data-office-option="+">Open a new office</button></div></div>';
 }
-async function openOfficeSetup() {
-  dialog('Open a new office',
-    field('Name', 'Office name', '', true) +
-    field('Root', 'Absolute repo folder on this host', '', true) +
-    (window.captainFolders ? '<button type="button" class="outline" id="browse-repo">Browse folders…</button>' : '') +
-    '<h3>Orchestrator</h3>' +
-    field('LeadName', 'Name', 'Orchestrator', true) +
-    '<p id="discovering" role="status">Checking engines on the office host…</p>',
-    'Create office', () => { throw Error('Engine discovery is still running.'); });
-  $('#submit').disabled = true;
-  if (window.captainFolders) $('#browse-repo').onclick = async () => {
-    try {
-      const folder = await window.captainFolders.chooseRepository();
-      if (folder && $('#dialog').open) $('[name=Root]').value = folder;
-    } catch (err) { $('#formerror').textContent = err.message; }
-  };
-  const loading = $('#discovering');
-  try {
-    const engines = await api(null, '/api/engines');
-    if (!loading.isConnected || !$('#dialog').open) return;
-    const options = engines.map((e) => [e.engine, e.engine]);
-    options.push(['Custom', 'Other installed executable…']);
-    loading.remove();
-    $('#fields').insertAdjacentHTML('beforeend',
-      select('LeadEngine', 'AI engine', options, options[0][0]) +
-      '<div id="setup-model"></div>' +
-      field('LeadEffort', 'Reasoning effort', 'medium') +
-      '<div id="setup-custom">' +
-      field('LeadCommand', 'Executable name or path on the host') +
-      area('LeadArgs', 'Arguments (one per line)') +
-      '<p class="sub">Available placeholders: {model}, {effort}, {root}, {prompt}. The CLI also receives the prompt on stdin.</p></div>');
-    const engine = $('[name=LeadEngine]');
-    function toggle() {
-      const custom = engine.value === 'Custom';
-      $('#setup-custom').hidden = !custom;
-      $('[name=LeadCommand]').required = custom;
-      const models = engines.find((e) => e.engine === engine.value)?.models || [];
-      $('#setup-model').innerHTML = select('LeadModel', 'Model',
-        [['', 'CLI default'], ...models.map((m) => [m.id, m.label])], '');
+function openOfficeSetup() {
+  let step = 0;
+  let enginesPromise;
+  const draft = { Root: '', Avatar: Math.floor(Math.random() * 16), LeadName: 'Orchestrator',
+    LeadEngine: '', LeadModel: '', LeadEffort: 'medium', LeadCommand: '', LeadArgs: '', Name: '' };
+  const remember = () => Object.assign(draft, Object.fromEntries(new FormData($('#form'))));
+  dialog('Open a new office', '', 'Continue', () => false);
+  async function showStep() {
+    $('#formerror').textContent = '';
+    $('#dialogtitle').textContent = ['1 of 3 · Project folder', '2 of 3 · Orchestrator', '3 of 3 · Office name'][step];
+    $('#submit').textContent = step === 2 ? 'Create office' : 'Continue';
+    $('#submit').disabled = step === 1;
+    const back = step ? '<button type="button" class="outline setup-back" id="setup-back">← Back</button>' : '';
+    if (step === 0) {
+      $('#fields').innerHTML = '<p class="sub">Choose the existing folder CaptainAI will use for repository work. Project files stay in this folder.</p>' +
+        field('Root', 'Absolute project folder on this host', draft.Root, true) +
+        (window.captainFolders ? '<button type="button" class="outline" id="browse-repo">Browse folders…</button>' : '') + back;
+      if (window.captainFolders) $('#browse-repo').onclick = async () => {
+        try {
+          const folder = await window.captainFolders.chooseRepository();
+          if (folder && $('#browse-repo')) $('[name=Root]').value = folder;
+        } catch (err) { $('#formerror').textContent = err.message; }
+      };
+    } else if (step === 1) {
+      $('#fields').innerHTML = '<p class="sub">The orchestrator assigns work, reviews agent reports, and brings decisions to you. Choose the local AI CLI it will run.</p>' +
+        '<p id="discovering" role="status">Checking engines on the office host…</p>' + back;
+      $('#setup-back').onclick = () => { remember(); step--; void showStep(); };
+      try {
+        enginesPromise ??= api(null, '/api/engines');
+        const engines = await enginesPromise;
+        if (!$('#dialog').open || step !== 1) return;
+        const options = engines.map((e) => [e.engine, e.engine]);
+        options.push(['Custom', 'Other installed executable…']);
+        $('#discovering').remove();
+        $('#fields').insertAdjacentHTML('beforeend',
+          avatarPicker(Number(draft.Avatar), []) +
+          field('LeadName', 'Orchestrator name', draft.LeadName, true) +
+          select('LeadEngine', 'AI engine', options, draft.LeadEngine || options[0][0]) +
+          '<div id="setup-model"></div>' +
+          field('LeadEffort', 'Reasoning effort', draft.LeadEffort) +
+          '<div id="setup-custom">' +
+          field('LeadCommand', 'Executable name or path on the host', draft.LeadCommand) +
+          area('LeadArgs', 'Arguments (one per line)', draft.LeadArgs) +
+          '<p class="sub">Arguments can use {model}, {effort}, {root}, and {prompt}.</p></div>');
+        $('#fields').append($('#setup-back'));
+        const engine = $('[name=LeadEngine]');
+        function toggle() {
+          const custom = engine.value === 'Custom';
+          $('#setup-custom').hidden = !custom;
+          $('[name=LeadCommand]').required = custom;
+          const models = engines.find((e) => e.engine === engine.value)?.models || [];
+          const current = engine.value === draft.LeadEngine ? draft.LeadModel : '';
+          $('#setup-model').innerHTML = custom
+            ? field('LeadModel', 'Model (optional)', current)
+            : select('LeadModel', 'Model', [['', 'CLI default'], ...models.map((m) => [m.id, m.label])], current);
+        }
+        engine.onchange = toggle;
+        toggle();
+        $('#submit').disabled = false;
+      } catch (err) {
+        enginesPromise = undefined;
+        if ($('#discovering')) $('#discovering').textContent = 'Could not read installed engines. Go back and continue to retry. ' + err.message;
+      }
+    } else {
+      $('#fields').innerHTML = '<p class="sub">Give this office a name, then review what will be saved.</p>' +
+        field('Name', 'Office name', draft.Name, true) +
+        '<dl class="office-properties"><dt>Project folder</dt><dd>' + esc(draft.Root) +
+        '</dd><dt>Orchestrator</dt><dd>' + esc(draft.LeadName) + ' · ' + esc(draft.LeadEngine) +
+        (draft.LeadModel ? ' · ' + esc(draft.LeadModel) : ' · CLI default model') +
+        ' · ' + esc(draft.LeadEffort || 'default effort') + '</dd></dl>' +
+        '<p class="sub">CaptainAI will save the office and its settings. It will not copy or change project files.</p>' + back;
     }
-    engine.onchange = toggle;
-    toggle();
-    $('#submit').disabled = false;
-    modalAction = (v) => change({ Action: 'office', Name: v.Name, Root: v.Root,
-      Lead: { Name: v.LeadName, Engine: v.LeadEngine, Model: v.LeadModel,
-        Effort: v.LeadEffort, Command: v.LeadCommand,
-        Args: v.LeadArgs.split('\n').filter(Boolean) } });
-  } catch (err) {
-    if (loading.isConnected) loading.textContent = 'Could not read installed engines. ' + err.message;
+    if (step) $('#setup-back').onclick = () => { remember(); step--; void showStep(); };
+    modalAction = async (values) => {
+      Object.assign(draft, values);
+      if (step < 2) { step++; await showStep(); return false; }
+      await change({ Action: 'office', Name: draft.Name, Root: draft.Root,
+        Lead: { Name: draft.LeadName, Avatar: Number(draft.Avatar), Engine: draft.LeadEngine,
+          Model: draft.LeadModel, Effort: draft.LeadEffort, Command: draft.LeadCommand,
+          Args: draft.LeadArgs.split('\n').filter(Boolean) } });
+    };
   }
+  void showStep();
+}
+function showOfficeProperties(target) {
+  const lead = target.Agents.find((a) => a.ID === target.Lead);
+  dialog('Office properties',
+    field('Name', 'Office name', target.Name, true) +
+    '<dl class="office-properties"><dt>Project folder</dt><dd>' + esc(target.Root) +
+    '</dd><dt>Orchestrator</dt><dd>' + portrait(lead) + ' ' + esc(lead.Name) +
+    '</dd><dt>AI engine</dt><dd>' + esc(lead.Engine) +
+    '</dd><dt>Model</dt><dd>' + esc(lead.Model || 'CLI default') +
+    '</dd><dt>Reasoning effort</dt><dd>' + esc(lead.Effort || 'Default') + '</dd></dl>' +
+    '<p class="sub">The project folder stays fixed for this office. Open a new office to use another folder.</p>' +
+    '<div class="office-card-actions"><button type="button" class="outline" id="office-lead-settings">Edit orchestrator</button>' +
+    '<button type="button" class="outline" id="office-delete"' +
+    (target.Running ? ' disabled title="Wait for the current run to finish"' : '') + '>Delete office</button></div>',
+    'Save office name', (v) => change({ Action: 'renameOffice', OfficeID: target.ID,
+      Revision: target.Revision, Name: v.Name }));
+  $('#office-lead-settings').onclick = () => {
+    $('#dialog').close();
+    chooseOffice(target.ID);
+    editAgent(lead);
+  };
+  $('#office-delete').onclick = () => { $('#dialog').close(); confirmOfficeDeletion(target); };
+}
+function confirmOfficeDeletion(target) {
+  if (target.Running) return toast('Wait for the current office run to finish before deleting it.');
+  dialog('Delete ' + target.Name + '?',
+    '<p>Deleting this office permanently removes its CaptainAI task board, conversations, questions, automations, queued work, agent settings, and uploaded attachments. Running work must finish first.</p>' +
+    '<p class="sub">The project folder, its files, and dedicated agent worktrees stay on disk.</p>' +
+    field('ConfirmName', 'Type ' + esc(target.Name) + ' to confirm', '', true),
+    'Delete office', (v) => change({ Action: 'deleteOffice', OfficeID: target.ID,
+      Revision: target.Revision, ConfirmName: v.ConfirmName }));
 }
 function chooseOffice(key) {
-  if (key === 'properties') {
-    const lead = office.Agents.find(a => a.ID === office.Lead);
-    dialog('Office properties',
-      '<dl class="office-properties"><dt>Office</dt><dd>' + esc(office.Name) +
-      '</dd><dt>Repository folder</dt><dd>' + esc(office.Root) +
-      '</dd><dt>Connection</dt><dd>' + esc($('#connection').textContent) +
-      '</dd><dt>Orchestrator</dt><dd>' + esc(lead.Name) + '</dd></dl>' +
-      '<button type="button" class="outline" id="office-lead-settings">Orchestrator settings</button>',
-      'Done', () => {});
-    $('#office-lead-settings').onclick = () => {
-      $('#dialog').close();
-      editAgent(lead);
-    };
-    return;
-  }
-  if (key === '+') {
-    return openOfficeSetup();
-  }
+  if (key === 'properties') return showOfficeProperties(office);
+  if (key === '+') return openOfficeSetup();
   localStorage.setItem('captain-office', key);
   page = 'Home';
   update(offices);
@@ -1371,8 +1428,8 @@ const portraitLabels = [
   'Dark hair and plum scarf', 'Brown curls and grey jacket', 'Red curls and cream sweater', 'Grey hair and dark blazer',
   'Silver updo and hoop earrings', 'Short curls and purple shirt', 'Short curls and dark jacket', 'Long hair and gold glasses',
 ];
-function avatarPicker(current) {
-  const available = portraitLabels.map((_, i) => i).filter(i => !office.Agents.some(a => a.Avatar === i));
+function avatarPicker(current, agents = office?.Agents || []) {
+  const available = portraitLabels.map((_, i) => i).filter(i => !agents.some(a => a.Avatar === i));
   const selected = current ?? (available.length ? available[Math.floor(Math.random() * available.length)] : Math.floor(Math.random() * portraitLabels.length));
   return '<fieldset class="avatar-picker"><legend>Avatar</legend><div class="portrait-options">' +
     portraitLabels.map((label, i) => '<label title="' + label + '"><input type="radio" name="Avatar" aria-label="' +
@@ -1506,8 +1563,18 @@ document.addEventListener('click', (e) => {
   if (!btn) return;
   if (btn.id === 'office-menu') return openOfficeMenu();
   if (btn.dataset.officeOption) {
-    $('#dialog').close();
+    if ($('#dialog').open) $('#dialog').close();
     return chooseOffice(btn.dataset.officeOption);
+  }
+  if (btn.dataset.officeProperties) {
+    const target = offices.find((o) => o.ID === btn.dataset.officeProperties);
+    if (target) showOfficeProperties(target);
+    return;
+  }
+  if (btn.dataset.officeRemove) {
+    const target = offices.find((o) => o.ID === btn.dataset.officeRemove);
+    if (target) confirmOfficeDeletion(target);
+    return;
   }
   if (
     btn.id === 'new-rule' ||

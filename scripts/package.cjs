@@ -8,6 +8,7 @@ const mac = process.platform === 'darwin';
 const out = path.resolve(process.argv[2] || path.join('release', process.platform + '-' + process.arch));
 const app = mac ? path.join(out, 'CaptainAI.app') : out;
 fs.mkdirSync(out, { recursive: true });
+if (mac) fs.rmSync(app, { recursive: true, force: true });
 fs.cpSync((mac ? path.resolve(distribution, '../..') : distribution), app, {
   recursive: true,
   verbatimSymlinks: true,

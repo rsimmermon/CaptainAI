@@ -33,6 +33,8 @@ Reuse the shared Markdown renderer and question cards across views. Keep model c
 
 Use Node.js 22.12 or newer. Install locked dependencies with `npm ci`, run the app with `npm start`, and run `npm test` before submitting changes. Use `npm run package` on each target platform to produce its native distribution. The desktop build workflow also exercises native clipboard behavior.
 
+Keep local build artifacts in `release/` for the operator to install. Do not copy development builds into `~/Applications` or `/Applications`. Install an app there only when the operator explicitly requests it and the build comes from a clean, committed release revision.
+
 Commit source, the dependency lockfile, tests, documentation and required runtime assets. Keep dependencies, generated builds, live office records, attachments and local credentials outside version control.
 
 ## Maintenance

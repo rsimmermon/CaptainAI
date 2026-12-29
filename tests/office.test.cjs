@@ -45,6 +45,54 @@ test('an empty host waits for explicit office and orchestrator setup', () => {
   reopened.stop();
 });
 
+test('office properties persist and confirmed deletion preserves project files', (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-office-manage-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = path.join(dir, 'repo');
+  const worktree = path.join(dir, 'agent-worktree');
+  fs.mkdirSync(repo);
+  fs.mkdirSync(worktree);
+  fs.writeFileSync(path.join(repo, 'project.txt'), 'keep');
+  fs.writeFileSync(path.join(worktree, 'changes.txt'), 'keep');
+  const host = new Offices(dir, repo);
+  host.stop();
+  host.change({ Action: 'office', Name: 'Alpha', Root: repo,
+    Lead: { Name: 'Captain', Avatar: 9, Engine: 'Custom', Command: process.execPath,
+      Model: 'local-model', Effort: 'high', Role: 'Coordinator' } });
+  const office = host.list[0];
+  assert.equal(office.Agents[0].Avatar, 9);
+  assert.equal(office.Agents[0].Model, 'local-model');
+  assert.equal(office.Agents[0].Role, 'Coordinator');
+  const edit = (values) => host.change({ OfficeID: office.ID, Revision: office.Revision, ...values });
+  edit({ Action: 'message', Text: 'Keep this history', Attachments: [
+    { name: 'evidence.txt', data: Buffer.from('uploaded').toString('base64') },
+  ] });
+  const attachment = office.Queue.flatMap((j) => j.Attachments || [])[0];
+  assert.ok(fs.existsSync(attachment.path));
+  edit({ Action: 'renameOffice', Name: 'Renamed office' });
+  assert.equal(office.Name, 'Renamed office');
+  assert.ok(office.Inbox.some((m) => m.Text.includes('Renamed office')));
+  assert.throws(() => edit({ Action: 'deleteOffice', ConfirmName: 'Alpha' }), /Type the office name/);
+  office.Running = { Kind: 'work', AgentID: office.Lead, TaskID: '', Brief: '', Depth: 0 };
+  assert.throws(() => edit({ Action: 'deleteOffice', ConfirmName: office.Name }), /current office run/);
+  office.Running = null;
+  assert.throws(() => host.change({ Action: 'deleteOffice', OfficeID: office.ID,
+    Revision: office.Revision - 1, ConfirmName: office.Name }), /office changed/);
+  edit({ Action: 'deleteOffice', ConfirmName: office.Name });
+  assert.deepEqual(host.list, []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'offices.json'))), []);
+  assert.equal(fs.existsSync(attachment.path), false);
+  assert.equal(fs.readFileSync(path.join(repo, 'project.txt'), 'utf8'), 'keep');
+  assert.equal(fs.readFileSync(path.join(worktree, 'changes.txt'), 'utf8'), 'keep');
+  const reopened = new Offices(dir, repo);
+  assert.deepEqual(reopened.list, []);
+  reopened.change({ Action: 'office', Name: 'Fresh office', Root: repo,
+    Lead: { Name: 'Captain', Engine: 'Custom', Command: process.execPath } });
+  assert.equal(reopened.list.length, 1);
+  reopened.stop();
+});
+
 test('an unavailable last opened office shows the chooser', () => {
   const vm = require('node:vm');
   const elements = new Map();
@@ -69,12 +117,62 @@ test('an unavailable last opened office shows the chooser', () => {
   const available = { ID: 'available', Name: 'Existing office', Root: '/repo', Revision: 1,
     Agents: [], Tasks: [], Queue: [], Inbox: [], Questions: [] };
   ctx.update([available]);
-  assert.match(elements.get('#content').innerHTML, /Choose an office/);
+  assert.match(elements.get('#content').innerHTML, /Manage offices/);
   assert.match(elements.get('#content').innerHTML, /Existing office/);
+  assert.match(elements.get('#content').innerHTML, /data-office-remove="available"/);
   vm.runInNewContext('render=()=>{}', ctx);
   ctx.chooseOffice('available');
   assert.equal(storage.get('captain-office'), 'available');
   assert.equal(elements.get('#crumb').textContent, 'Existing office');
+});
+
+test('new office setup guides the folder, orchestrator, and name before creation', async () => {
+  const vm = require('node:vm');
+  const elements = new Map();
+  const node = (selector) => {
+    if (!elements.has(selector)) elements.set(selector, {
+      textContent: '', innerHTML: '', open: true,
+      showModal() { this.open = true; },
+      insertAdjacentHTML(_position, html) { this.innerHTML += html; },
+      append() {}, remove() {},
+    });
+    return elements.get(selector);
+  };
+  node('[name=LeadEngine]').value = 'Codex';
+  const ctx = {
+    URLSearchParams, location: { hash: '' }, window: {},
+    localStorage: { getItem: () => null },
+    document: { querySelector: node, addEventListener() {} },
+    fetch: () => new Promise(() => {}), setInterval() {},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  vm.runInNewContext("api=async()=>[{engine:'Codex',models:[{id:'model-x',label:'Model X'}]}]", ctx);
+  ctx.openOfficeSetup();
+  assert.match(node('#fields').innerHTML, /Absolute project folder/);
+  assert.doesNotMatch(node('#fields').innerHTML, /Orchestrator name/);
+  await vm.runInNewContext("modalAction({Root:'/repo'})", ctx);
+  assert.match(node('#fields').innerHTML, /Orchestrator name/);
+  assert.match(node('#fields').innerHTML, /Avatar/);
+  assert.match(node('#setup-model').innerHTML, /model-x/);
+  node('[name=LeadEngine]').value = 'Custom';
+  node('[name=LeadEngine]').onchange();
+  assert.match(node('#setup-model').innerHTML, /Model \(optional\)/);
+  node('[name=LeadEngine]').value = 'Codex';
+  node('[name=LeadEngine]').onchange();
+  await vm.runInNewContext("modalAction({Avatar:'5',LeadName:'Captain',LeadEngine:'Codex',LeadModel:'model-x',LeadEffort:'high',LeadCommand:'',LeadArgs:''})", ctx);
+  assert.match(node('#fields').innerHTML, /Office name/);
+  assert.match(node('#fields').innerHTML, /Captain · Codex · model-x · high/);
+  assert.equal(node('#submit').textContent, 'Create office');
+  vm.runInNewContext('change=async(v)=>globalThis.created=v', ctx);
+  await vm.runInNewContext("modalAction({Name:'Studio'})", ctx);
+  assert.equal(ctx.created.Name, 'Studio');
+  assert.equal(ctx.created.Root, '/repo');
+  assert.equal(ctx.created.Lead.Avatar, 5);
+  assert.equal(ctx.created.Lead.Model, 'model-x');
+  ctx.confirmOfficeDeletion({ ID: 'office', Name: 'Alpha', Running: null, Revision: 1 });
+  assert.match(node('#fields').innerHTML, /permanently removes its CaptainAI task board/);
+  assert.match(node('#fields').innerHTML, /project folder, its files, and dedicated agent worktrees stay on disk/);
+  assert.match(node('#fields').innerHTML, /Type Alpha to confirm/);
 });
 
 test('paired operator drives a custom worker through the board and Inbox', async (t) => {
@@ -200,6 +298,11 @@ test('paired operator drives a custom worker through the board and Inbox', async
   const list = await (await api('state', admin)).json();
   assert.equal(list[1].Tasks.length, 0);
   assert.equal(list[1].Agents.length, 1);
+  const removed = await api('change', token, { Action: 'deleteOffice', OfficeID: list[1].ID,
+    Revision: list[1].Revision, ConfirmName: 'Second office' });
+  assert.equal(removed.status, 200);
+  assert.equal((await removed.json()).length, 1);
+  assert.equal(fs.existsSync(other), true);
 });
 test('CLI presets preserve model and effort as individual arguments', () => {
   for (const Engine of ['Claude', 'Codex']) {
