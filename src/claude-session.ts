@@ -2,7 +2,7 @@ import { engineEnv } from './catalog';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { SessionTurn } from './sessions';
-import { fingerprint, toolUse, type ToolUse } from './sessions';
+import { fingerprint, toolResult, toolUse, type ToolUse } from './sessions';
 import { runningAgents, idleMilliseconds } from './codex-server';
 
 interface Callbacks {
@@ -116,6 +116,7 @@ function connect(
         const op = toolsUsed.get(part.tool_use_id);
         if (part.type !== 'tool_result' || !op) continue;
         toolsUsed.delete(part.tool_use_id);
+        active.activity('', toolResult(part.tool_use_id, part.content, part.is_error === true));
         if (approved.delete(part.tool_use_id)) active.activity('Approved tool ' +
           (part.is_error ? 'failed' : 'completed') + ': ' + op.slice(0, 400));
         if (active.session.toolResult?.(op, part.is_error === true)) {
@@ -150,9 +151,11 @@ function connect(
       if (active.worker)
         for (const part of ev.message?.content ?? []) {
           if (part.type === 'text') active.activity(part.text);
+          if (part.type === 'thinking' && typeof part.thinking === 'string' && part.thinking.trim())
+            active.activity('Thinking.', toolUse('Thinking', part.thinking.trim()));
           if (part.type === 'tool_use') {
             toolsUsed.set(part.id, part.name + ' ' + JSON.stringify(part.input));
-            active.activity('Using ' + part.name + '.', toolUse(part.name, part.input));
+            active.activity('Using ' + part.name + '.', toolUse(part.name, part.input, part.id));
           }
         }
     }

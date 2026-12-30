@@ -423,7 +423,21 @@
 .chat-tool-from { margin-right: 8px; font-family: var(--font-ui); font-weight: 600; color: var(--ink); }
 .chat-tool-name { font-weight: 600; color: var(--ink-2); }
 .chat-tool-detail { margin-left: 8px; color: var(--muted); }
-.chat-tool-input {
+.chat-tool-failed { margin-left: 8px; color: var(--err, #c0392b); }
+.chat-tool-time { margin-left: 8px; color: var(--muted); }
+.chat-tool-output { border-left: 2px solid var(--line); }
+.chat-thinking .chat-tool-input {
+  background: none;
+  border-left: 2px solid var(--line);
+  border-radius: 0;
+  color: var(--muted);
+  font: 12px/1.5 var(--font-ui);
+  max-height: none;
+}
+.waiting-turn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.waiting-turn strong { color: var(--ink); }
+.chat-tool-input,
+.chat-tool-output {
   margin: 4px 0 2px 14px;
   padding: 6px 10px;
   max-height: 220px;

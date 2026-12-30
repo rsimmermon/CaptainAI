@@ -57,6 +57,11 @@ async function connect() {
   $('#pair').hidden = !localStorage.getItem('captain-admin');
   await refresh();
   setInterval(refresh, 1800);
+  // Keeps the working line's clock moving between refreshes.
+  setInterval(() => {
+    for (const node of document.querySelectorAll('[data-since]'))
+      node.textContent = elapsed(Date.now() - Date.parse(node.dataset.since));
+  }, 1000);
 }
 function toast(msg) {
   $('#toast').textContent = msg;
@@ -1189,6 +1194,33 @@ function toolOf(e) {
   if (ran && office.Agents.some((a) => a.Name === e.From && a.Engine === 'Codex'))
     return { name: 'Shell', detail: ran[1] };
 }
+// The first line of a command, without the login-shell wrapper Codex puts around it.
+function commandLine(detail) {
+  const line = detail.split('\n', 1)[0];
+  const inner = /^\S*\/(?:ba|z)?sh -l?c (["'])(.*)\1$/.exec(line);
+  return inner ? inner[2] : line;
+}
+function elapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+}
+// What the running agent is doing now, read from the last step its turn recorded.
+function workingLine() {
+  const job = office.Running, name = nameOf(job.AgentID);
+  let last;
+  for (let i = office.Inbox.length - 1; i >= 0 && i > office.Inbox.length - 200; i--)
+    if (job.RunID && office.Inbox[i].RunID === job.RunID) { last = office.Inbox[i]; break; }
+  const tool = last && toolOf(last);
+  const step = job.Kind === 'compact' ? 'is compacting its context'
+    : !tool || tool.name === 'Thinking' || tool.output !== undefined ? 'is thinking'
+    : tool.detail ? 'is running ' + commandLine(tool.detail).slice(0, 120)
+    : 'is using ' + tool.name;
+  return '<div class="waiting-turn" role="status"><i></i><strong>' + esc(name) + '</strong> ' + esc(step) +
+    (job.Started ? ' · <span data-since="' + esc(job.Started) + '">' +
+      esc(elapsed(Date.now() - Date.parse(job.Started))) + '</span>' : '') +
+    (last ? ' · last step ' + esc(new Date(last.Time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })) : '') +
+    '</div>';
+}
 function messageKind(e) {
   if (toolOf(e)) return 'tool';
   if (e.From === 'You') return 'outgoing';
@@ -1200,15 +1232,20 @@ function messageRow(e, index, prev) {
   const clock = new Date(e.Time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   if (kind === 'tool') {
     const tool = toolOf(e), key = office.ID + '/' + index;
-    const line = tool.detail.split('\n', 1)[0];
+    const line = commandLine(tool.detail);
+    const thinking = tool.name === 'Thinking';
     const summary =
       (prev?.From === e.From ? '' : '<span class="chat-tool-from">' + esc(e.From) + '</span>') +
       '<span class="chat-tool-name">' + esc(tool.name) + '</span>' +
-      (line ? '<span class="chat-tool-detail">' + esc(line.length > 160 ? line.slice(0, 159) + '…' : line) + '</span>' : '');
-    return tool.detail
-      ? '<details class="session-message chat-tool" data-tool="' + index + '" title="' + esc(e.From + ' · ' + clock) + '"' +
-        (openTools.has(key) ? ' open' : '') + '><summary>' + summary + '</summary><pre class="chat-tool-input">' +
-        esc(tool.detail) + '</pre></details>'
+      (line ? '<span class="chat-tool-detail">' + esc(line.length > 160 ? line.slice(0, 159) + '…' : line) + '</span>' : '') +
+      (tool.failed ? '<span class="chat-tool-failed">failed</span>' : '') +
+      (tool.ms >= 1000 ? '<span class="chat-tool-time">' + esc(elapsed(tool.ms)) + '</span>' : '');
+    return tool.detail || tool.output
+      ? '<details class="session-message chat-tool' + (thinking ? ' chat-thinking' : '') + '" data-tool="' + index +
+        '" title="' + esc(e.From + ' · ' + clock) + '"' +
+        (openTools.has(key) ? ' open' : '') + '><summary>' + summary + '</summary>' +
+        (tool.detail ? '<pre class="chat-tool-input">' + esc(tool.detail) + '</pre>' : '') +
+        (tool.output ? '<pre class="chat-tool-output">' + esc(tool.output) + '</pre>' : '') + '</details>'
       : '<div class="session-message chat-tool is-plain" title="' + esc(e.From + ' · ' + clock) + '">' + summary + '</div>';
   }
   const expanded = expandedTurns.has(office.ID + '/' + index);
@@ -1278,9 +1315,7 @@ function transcript(a, all = false) {
     '">' +
     (rows || '<div class="session-empty">Start a conversation with ' + esc(a.Name) + '.</div>') +
     (office.Running && (all || office.Running.AgentID === a.ID)
-      ? '<div class="waiting-turn" role="status"><i></i>' +
-        esc(nameOf(office.Running.AgentID)) +
-        ' is working…</div>'
+      ? workingLine()
       : '') +
     '</div>'
   );

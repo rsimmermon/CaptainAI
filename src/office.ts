@@ -106,6 +106,8 @@ interface Job {
   RunID?: string;
   TriageID?: string;
   RecoveryReview?: boolean;
+  // When the current turn began, for the conversation's working line.
+  Started?: string;
   // How many times the host has sent this job back after an interruption.
   Resumed?: number;
   DeliveryIDs?: string[];
@@ -268,7 +270,7 @@ function resumeInterrupted(o: Office, job: Job) {
   const task = o.Tasks.find((t) => t.ID === job.TaskID);
   if (job.Kind === 'work' && task && task.Status === 'Needs-Input') task.Status = 'In-Progress';
   for (const q of o.Questions.filter((q) => job.DeliveryIDs?.includes(q.ID))) q.Delivery = 'queued';
-  o.Queue.unshift({ ...job, RunID: undefined, MessageID: undefined, Resumed: (job.Resumed ?? 0) + 1,
+  o.Queue.unshift({ ...job, RunID: undefined, MessageID: undefined, Started: undefined, Resumed: (job.Resumed ?? 0) + 1,
     Brief: job.Brief.startsWith(resumeNote) ? job.Brief : resumeNote + job.Brief });
 }
 function parkInterrupted(o: Office, job: Job) {
@@ -1561,6 +1563,7 @@ export class Offices {
     }
     for (const q of deliveries) q.Delivery = 'running';
     j.RunID = flight?.run || randomUUID();
+    j.Started = new Date().toISOString();
     o.Running = j;
     if (j.MessageID && !flight) {
       event(
@@ -1806,7 +1809,17 @@ export class Offices {
           },
           this.controller.signal,
           (message, tool) => {
-            if (this.stopped || j.Kind === 'review' || objectReply(message)?.Question) return;
+            if (this.stopped || j.Kind === 'review') return;
+            if (tool?.id && tool.output !== undefined && !tool.name) {
+              // A finished call: its output joins the line that announced it.
+              const call = o.Inbox.slice(-400).reverse().find((m) => m.RunID === j.RunID && m.Tool?.id === tool.id);
+              if (!call) return;
+              call.Tool = { ...call.Tool!, output: tool.output,
+                ...(tool.failed && { failed: true }), ...(tool.ms !== undefined && { ms: tool.ms }) };
+              this.save(o);
+              return;
+            }
+            if (!message || objectReply(message)?.Question) return;
             event(o, a.Name, to, message, j.TaskID);
             o.Inbox.at(-1)!.RunID = j.RunID;
             if (tool) o.Inbox.at(-1)!.Tool = tool;

@@ -2425,3 +2425,39 @@ test('a tool call keeps its command for the conversation and out of orchestrator
   t.after(() => again.stop());
   assert.deepEqual(again.list[0].Inbox.find(m => m.Tool).Tool, row.Tool);
 });
+test('a finished tool call joins its output to the step that announced it', async t => {
+  const { toolUse, toolResult } = require('../dist/sessions');
+  assert.deepEqual(toolResult('a', [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }], true),
+    { name: '', detail: '', id: 'a', output: 'one\ntwo', failed: true });
+  assert.equal(toolResult('a', 'x'.repeat(5000), false).output.length, 4002);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-steps-'));
+  const prompts = [];
+  let workerID, during;
+  const host = makeOffices(dir, dir, async (agent, cwd, prompt, worker, usage, signal, activity) => {
+    if (worker) {
+      activity('Thinking.', toolUse('Thinking', 'Compare the two validators first.'));
+      activity('Running npm test', toolUse('Shell', 'npm test', 'call-1'));
+      during = { ...host.list[0].Running, steps: host.list[0].Inbox.length };
+      activity('', toolResult('call-1', '2 passing\n1 failing', true, 4200));
+      activity('', toolResult('unknown', 'ignored', false));
+      return 'One test fails.';
+    }
+    prompts.push(prompt);
+    return prompts.length === 1
+      ? JSON.stringify({ Reply: 'Assigning.', Task: { Title: 'Check', Brief: 'Run the tests', Assignee: workerID }, Dispatch: true })
+      : '{"Reply":"Reviewed."}';
+  });
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const o = host.list[0];
+  host.change({ Action: 'agent', OfficeID: o.ID, Revision: o.Revision, Agent: { Name: 'Worker', Engine: 'Codex' } });
+  workerID = o.Agents[1].ID;
+  host.change({ Action: 'message', OfficeID: o.ID, Text: 'Run the tests' });
+  for (let n = 0; n < 200 && (o.Running || o.Queue.length); n++) await new Promise(r => setTimeout(r, 5));
+  const steps = o.Inbox.filter(m => m.Tool);
+  // The result added no row of its own.
+  assert.deepEqual(steps.map(m => [m.Text, m.Tool.name]), [['Thinking.', 'Thinking'], ['Running npm test', 'Shell']]);
+  assert.deepEqual(steps[1].Tool, { name: 'Shell', id: 'call-1', detail: 'npm test', output: '2 passing\n1 failing', failed: true, ms: 4200 });
+  assert.ok(!Number.isNaN(Date.parse(during.Started)));
+  assert.equal(during.RunID, steps[1].RunID);
+  assert.ok(prompts.every(p => !p.includes('1 failing') && !p.includes('Compare the two validators')));
+});

@@ -1,7 +1,7 @@
 {
   "name": "captainai",
   "productName": "CaptainAI",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "private": true,
   "description": "An agent office for desktop and phone",
   "main": "dist/desktop.js",

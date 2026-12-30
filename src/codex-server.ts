@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { toolUse, type SessionTurn, type ToolUse } from './sessions';
+import { toolResult, toolUse, type SessionTurn, type ToolUse } from './sessions';
 import type { Agent } from './office';
 import type { Attachment } from './attachments';
 import { codexServerCommand, engineEnv } from './catalog';
@@ -246,7 +246,28 @@ class CodexServer {
             if (worker) activity(reply);
           }
           if (method === 'item/started' && worker && p.item.type === 'commandExecution')
-            activity('Running ' + p.item.command, toolUse('Shell', String(p.item.command)));
+            activity('Running ' + p.item.command, toolUse('Shell', String(p.item.command), p.item.id));
+          if (method === 'item/completed' && worker && p.item?.type === 'commandExecution')
+            activity('', toolResult(p.item.id, p.item.aggregatedOutput,
+              typeof p.item.exitCode === 'number' && p.item.exitCode !== 0, p.item.durationMs));
+          // What the model was weighing between commands, when the provider summarizes it.
+          if (method === 'item/completed' && worker && p.item?.type === 'reasoning') {
+            const thought = (p.item.summary ?? []).join('\n\n').trim();
+            if (thought) activity('Thinking.', toolUse('Thinking', thought));
+          }
+          if (method === 'item/completed' && worker && p.item?.type === 'fileChange' && p.item.changes?.length) {
+            const changes = p.item.changes as { path: string; kind?: { type?: string }; diff?: string }[];
+            const paths = changes.map((c) =>
+              (c.kind?.type === 'add' ? 'add ' : c.kind?.type === 'delete' ? 'delete ' : '') + c.path).join('\n');
+            activity('Edited ' + changes.length + (changes.length === 1 ? ' file.' : ' files.'), {
+              ...toolResult(p.item.id, changes.map((c) => c.diff || '').join('\n'), p.item.status === 'failed'),
+              ...toolUse('Edit', paths, p.item.id),
+            });
+          }
+          if (method === 'item/started' && worker && p.item?.type === 'mcpToolCall')
+            activity('Using ' + p.item.tool + '.', toolUse(p.item.server + '.' + p.item.tool, p.item.arguments, p.item.id));
+          if (method === 'item/started' && worker && p.item?.type === 'webSearch' && typeof p.item.query === 'string')
+            activity('Searching the web.', toolUse('Web search', p.item.query));
           if (method === 'turn/completed' && p.turn.id === turn) {
             if (p.turn.status === 'completed' && reply.trim()) resolve(reply);
             else
@@ -261,6 +282,7 @@ class CodexServer {
         cwd,
         model: agent.Model || undefined,
         effort: agent.Effort || undefined,
+        ...(worker && { summary: 'auto' }),
         ...permissions,
         input: [
           { type: 'text', text: prompt },
