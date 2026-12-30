@@ -17,6 +17,21 @@ const partial = installer + '.partial.dmg';
 const writable = path.join(staging, 'writable.dmg');
 let mount;
 let attached = false;
+function attach(image, readOnly = false) {
+  const args = ['attach', '-plist', '-nobrowse', '-noautoopen'];
+  if (readOnly) args.push('-readonly');
+  const mounted = execFileSync('hdiutil', [...args, image]);
+  const plist = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', '-'],
+    { input: mounted, encoding: 'utf8' }));
+  const point = plist['system-entities']?.find((entry) => entry['mount-point'])?.['mount-point'];
+  if (!point) throw new Error('macOS did not report the mounted installer volume.');
+  return point;
+}
+function checkLayout(file) {
+  const data = fs.readFileSync(file);
+  if (data.toString('ascii', 4, 8) !== 'Bud1' || !data.includes(Buffer.from('background.png')))
+    throw new Error('The saved Finder layout has no background. Refresh it from an interactive macOS session.');
+}
 try {
   const contents = path.join(staging, 'contents');
   fs.mkdirSync(contents);
@@ -27,27 +42,33 @@ try {
   fs.copyFileSync(path.join(__dirname, '..', 'assets', 'dmg-background.png'),
     path.join(contents, '.background', 'background.png'));
   const layout = path.join(__dirname, '..', 'assets', 'dmg-layout.dsstore');
-  if (process.env.CAPTAIN_DMG_REFRESH_LAYOUT !== '1')
+  if (process.env.CAPTAIN_DMG_REFRESH_LAYOUT !== '1') {
+    checkLayout(layout);
     fs.copyFileSync(layout, path.join(contents, '.DS_Store'));
+  }
   execFileSync('hdiutil', [
     'create', '-volname', 'CaptainAI', '-srcfolder', contents,
     '-fs', 'HFS+', '-format', 'UDRW', '-ov', writable,
   ], { stdio: 'inherit' });
-  const mounted = execFileSync('hdiutil', ['attach', '-plist', '-nobrowse', '-noautoopen', writable]);
-  const plist = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', '-'],
-    { input: mounted, encoding: 'utf8' }));
-  mount = plist['system-entities']?.find((entry) => entry['mount-point'])?.['mount-point'];
-  if (!mount) throw new Error('macOS did not report the mounted installer volume.');
+  mount = attach(writable);
   attached = true;
   execFileSync('xcrun', ['SetFile', '-a', 'C', mount]);
-  if (process.env.CAPTAIN_DMG_REFRESH_LAYOUT === '1') {
+  const refresh = process.env.CAPTAIN_DMG_REFRESH_LAYOUT === '1';
+  if (refresh)
     execFileSync('osascript', [path.join(__dirname, 'dmg-layout.applescript'), mount], { stdio: 'inherit' });
-    fs.copyFileSync(path.join(mount, '.DS_Store'), layout);
-  }
   if (!fs.existsSync(path.join(mount, '.DS_Store')))
     throw new Error('The mounted installer has no Finder layout.');
   execFileSync('hdiutil', ['detach', mount], { stdio: 'inherit' });
   attached = false;
+  if (refresh) {
+    // Finder flushes its view settings while the writable volume is detached.
+    mount = attach(writable, true);
+    attached = true;
+    fs.copyFileSync(path.join(mount, '.DS_Store'), layout);
+    checkLayout(layout);
+    execFileSync('hdiutil', ['detach', mount], { stdio: 'inherit' });
+    attached = false;
+  }
   execFileSync('hdiutil', ['convert', writable, '-format', 'UDZO', '-ov', '-o', partial],
     { stdio: 'inherit' });
   fs.renameSync(partial, installer);
