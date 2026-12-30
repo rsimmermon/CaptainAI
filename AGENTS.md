@@ -41,6 +41,6 @@ Commit source, the dependency lockfile, tests, documentation and required runtim
 
 ## Maintenance
 
-Rob Simmermon (`@rsimmermon`, `robsimmtech@gmail.com`) maintains the repository and authors changes to its branches. See the README for setup, phone pairing, workspace modes and automation behavior.
+Rob Simmermon (`@rsimmermon`, `robsimmtech@gmail.com`) maintains the repository and reviews external pull requests. Contributors can propose changes from branches in their own forks. See the README for setup, phone pairing, workspace modes and automation behavior.
 
-Use only the maintainer’s Git identity for commits. Never add AI-agent co-author trailers, signatures, contributor credits, generated-by notices, or other attribution to commits, tags, pull requests, issues, comments, releases, or other repository actions. Check the final author, committer, message and any outgoing text before publication.
+For maintainer-side commits, use only the maintainer’s Git identity. Never add AI-agent co-author trailers, signatures, contributor credits, generated-by notices, or other attribution to commits, tags, pull requests, issues, comments, releases, or other repository actions. Check the final author, committer, message and any outgoing text before publication.

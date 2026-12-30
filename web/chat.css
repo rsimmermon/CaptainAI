@@ -646,7 +646,8 @@ body.home-open {
   min-height: 0;
 }
 .home-open main > header {
-  display: none;
+  height: 56px;
+  font-size: 12px;
 }
 .office-properties dd {
   margin: 2px 0 12px;
@@ -737,6 +738,9 @@ body.home-open {
   overflow: auto;
 }
 @media (max-width: 720px) {
+  .home-open main > header {
+    height: 38px;
+  }
   body.home-open {
     display: grid;
     grid-template-columns: minmax(0, 1fr);

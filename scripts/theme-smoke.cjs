@@ -59,6 +59,7 @@ app.whenReady().then(async () => {
             theme: document.documentElement.dataset.theme,
             background: getComputedStyle(document.documentElement).backgroundColor,
             page: document.querySelector('#page').textContent,
+            headerHeight: document.querySelector('main > header').getBoundingClientRect().height,
             selected: document.querySelector('input[name="captain-theme"]:checked')?.value,
             overflow: document.documentElement.scrollWidth > innerWidth + 2,
             prBackground: document.querySelector('.pr-results') &&
@@ -68,6 +69,8 @@ app.whenReady().then(async () => {
             throw Error('Appearance or navigation did not apply: ' + JSON.stringify({ size, theme, page, state }));
           if (page !== 'Tasks' && state.overflow)
             throw Error('Horizontal page overflow: ' + JSON.stringify({ size, theme, page }));
+          if (page === 'Home' && state.headerHeight !== (size === 'phone' ? 38 : 56))
+            throw Error('Home header is missing or incorrectly sized: ' + JSON.stringify({ size, theme, state }));
           if (page === 'Version Control' && state.prBackground !==
               (theme === 'dark' ? 'rgb(32, 42, 40)' : 'rgb(255, 255, 255)'))
             throw Error('PR list did not change theme: ' + JSON.stringify({ size, theme, state }));
