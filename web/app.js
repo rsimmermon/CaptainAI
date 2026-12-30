@@ -12,6 +12,7 @@ const paths = {
   Session: 'M5 5h14v11H9l-4 4z',
   Home: 'M3 10 12 3l9 7v10h-6v-7H9v7H3z',
   Tasks: 'M3 4h18v16H3z M9 4v16 M15 4v16',
+  'Version Control': 'M7 8v9 M17 17v-4q0-7-6-7 m3-3-3 3 3 3 M9 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M9 19a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M19 19a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
   Conversations: 'M3 14l3-9h12l3 9v5H3z M3 14h5l2 3h4l2-3h5',
   Automations: 'M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9 M12 7v5l4 2',
   Agents:
@@ -849,7 +850,7 @@ function paintNavigation() {
         '</div><p class="roster-empty" hidden>No matching agents</p>'
       : '') +
     '</section>';
-  const links = ['Home', 'Tasks', 'Conversations', 'Automations', 'Agents']
+  const links = ['Home', 'Tasks', 'Conversations', 'Automations', 'Agents', 'Version Control']
     .map((k) => {
       const active = k === page || (page === 'Session' && k === 'Agents');
       const link =
@@ -1388,6 +1389,56 @@ function bindHomeDivider() {
   });
   homeObserver.observe(group);
 }
+function mountPullRequests(panel, target) {
+  panel.dataset.office = target.ID;
+  panel.dataset.root = target.Root;
+  const context = panel.querySelector('.pr-context');
+  const results = panel.querySelector('.pr-results');
+  const state = panel.querySelector('select');
+  const mine = panel.querySelector('input');
+  const refresh = panel.querySelector('button');
+  let generation = 0;
+  async function load() {
+    const request = ++generation;
+    refresh.disabled = true;
+    results.textContent = 'Loading pull requests…';
+    try {
+      const query = new URLSearchParams({office: target.ID, state: state.value, mine: mine.checked ? '1' : '0'});
+      const data = await api(null, '/api/pull-requests?' + query);
+      if (request !== generation || !panel.isConnected) return;
+      panel.querySelector('.pr-filters').hidden = !data.isRepository;
+      if (!data.isRepository) {
+        context.textContent = target.Root;
+        results.textContent = 'This office folder isn’t a Git repository.';
+        return;
+      }
+      context.textContent = data.repository + ' · Signed in as @' + data.login;
+      if (!data.rows.length) {
+        results.textContent = 'No pull requests match these filters.';
+        return;
+      }
+      results.innerHTML = '<ul>' + data.rows.map(pr => {
+        const status = pr.state === 'MERGED' ? 'Merged' : pr.state === 'CLOSED' ? 'Closed' : pr.isDraft ? 'Draft' : 'Open';
+        const author = pr.author?.login ? '@' + pr.author.login : 'Unknown author';
+        const name = /^https:\/\//i.test(pr.url)
+          ? '<a href="' + esc(pr.url) + '" target="_blank" rel="noopener noreferrer">' + esc(pr.title) + '</a>'
+          : esc(pr.title);
+        return '<li><div>' + name + '<small>#' + esc(pr.number) + ' · ' + esc(author) + ' · opened ' +
+          esc(new Date(pr.createdAt).toLocaleDateString()) + '</small></div><span class="pr-status ' +
+          status.toLowerCase() + '">' + status + '</span></li>';
+      }).join('') + '</ul>' + (data.rows.length === 50 ? '<small>Showing the first 50 matches.</small>' : '');
+    } catch (error) {
+      if (request !== generation || !panel.isConnected) return;
+      context.textContent = target.Root;
+      results.textContent = error.message;
+    } finally {
+      if (request === generation) refresh.disabled = false;
+    }
+  }
+  panel.onchange = load;
+  refresh.onclick = load;
+  void load();
+}
 function render() {
   turnObserver?.disconnect();
   homeObserver?.disconnect();
@@ -1420,6 +1471,8 @@ function render() {
       }
     : null;
   paintNavigation();
+  const activePanel = $('#pull-requests');
+  if (page === 'Version Control' && activePanel?.dataset.office === office.ID && activePanel.dataset.root === office.Root) return;
   let html;
   if (page === 'Home') {
     const response = office.Inbox.findLastIndex(
@@ -1482,6 +1535,12 @@ function render() {
         })
         .join('') +
       '</div>';
+  } else if (page === 'Version Control') {
+    html = '<section id="pull-requests"><div class="title"><div><h1>Pull requests</h1><div class="sub pr-context">' +
+      esc(office.Root) + '</div></div><button class="outline">Refresh</button></div>' +
+      '<div class="pr-filters"><label>State <select><option value="open">Open</option><option value="closed">Closed</option>' +
+      '<option value="merged">Merged</option><option value="all">All states</option></select></label>' +
+      '<label><input type="checkbox"> Authored by me</label></div><div class="pr-results" aria-live="polite"></div></section>';
   } else if (page === 'Automations') {
     html = automationPage();
   } else if (page === 'Conversations') {
@@ -1526,6 +1585,7 @@ function render() {
   }
   document.body.classList.toggle('home-open', page === 'Home');
   $('#content').innerHTML = '<div class="wrap">' + html + '</div>';
+  if (page === 'Version Control') mountPullRequests($('#pull-requests'), office);
   const openById = new Map(pendingQuestions().map((q) => [q.ID, q]));
   for (const slot of document.querySelectorAll('[data-answer-question]')) {
     const q = openById.get(slot.dataset.answerQuestion);

@@ -25,6 +25,7 @@ On Windows, run `npm run installer:win` to build the per-user Squirrel installer
 ## Work in an office
 
 - **Home** shows an empty floor and a composer for the orchestrator.
+- **Version Control** lists up to 50 pull requests for the office repository and shows the GitHub account used by the host. Install GitHub CLI on the host and sign in with `gh auth login`. Filter by state or **Authored by me**, select a title to open the PR, or use **Refresh** to reload the list.
 - **Tasks** organizes cards into To-Do, In-Progress, Blocked, Needs-Input and Done. Open a card to edit its brief, status or assignee.
 - **Conversations** shows operator messages, handoffs, results, questions and failures in order. Linked cards open the associated task.
 - **Agents** configures each CLI, model, thinking level, role description and goals. Choose a role template to fill the description and goals, then edit either field. Both appear on the agent card and in the session. The orchestrator panel and worker cards show status and the percentage of the model context window used. Expand Agents in the navigation to search names and recent notes or open a session. A Codex or Claude agent shows Sleeping when its saved session has no live process. Opening a session window reads the office transcript without waking the agent.

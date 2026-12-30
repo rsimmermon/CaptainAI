@@ -10,6 +10,7 @@ import { outputPath } from './outputs';
 import { Offices } from './office';
 import { launchPreview, type Runner } from './runner';
 import { fingerprint } from './sessions';
+import { pullRequests } from './pull-requests';
 
 const web = resolve(__dirname, '../web');
 const files: Record<string, string> = {
@@ -164,6 +165,13 @@ export async function startHost(options: HostOptions, runner?: Runner) {
         }
         if (path === '/api/engines' && req.method === 'GET') {
           res.end(JSON.stringify(await getCatalog()));
+          return;
+        }
+        if (path === '/api/pull-requests' && req.method === 'GET') {
+          const params = new URLSearchParams(req.url?.split('?')[1]);
+          const office = offices.list.find(o => o.ID === params.get('office'));
+          if (!office) throw Error('Unknown office.');
+          res.end(JSON.stringify(await pullRequests(office.Root, params.get('state') || 'open', params.get('mine') === '1')));
           return;
         }
         if (path.startsWith('/api/output/') && req.method === 'GET') {

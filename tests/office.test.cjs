@@ -24,6 +24,23 @@ function makeOffices(dir, root, runner) {
   return host;
 }
 
+test('Version Control checks the selected office folder before invoking GitHub CLI', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-prs-'));
+  const host = await startHost({dir: path.join(dir, 'host'), root: dir, port: 0});
+  t.after(() => { host.close(); fs.rmSync(dir, {recursive: true, force: true}); });
+  const [origin, token] = host.url.split('/#desktop=');
+  const headers = {Authorization: 'Bearer ' + token, 'Content-Type': 'application/json'};
+  const created = await fetch(origin + '/api/change', {method: 'POST', headers,
+    body: JSON.stringify({Action: 'office', Name: 'Local files', Root: dir,
+      Lead: {Name: 'Lead', Engine: 'Custom', Command: process.execPath}})});
+  const [office] = await created.json();
+  const endpoint = origin + '/api/pull-requests?office=' + office.ID;
+  assert.equal((await fetch(endpoint)).status, 401);
+  assert.equal((await fetch(endpoint + '&state=invalid', {headers})).status, 400);
+  const result = await fetch(endpoint + '&root=' + encodeURIComponent(process.cwd()), {headers});
+  assert.deepEqual(await result.json(), {isRepository: false});
+});
+
 test('a Git receive hook waits for a phone decision and updates only the approved ref', async (t) => {
   const { execFile, execFileSync } = require('node:child_process');
   const asyncExec = require('node:util').promisify(execFile);
@@ -1104,7 +1121,8 @@ test('Agents navigation and disclosure act independently of the saved rail width
   ctx.document.body.classList = { toggle() {} };
   vm.runInNewContext("office={ID:'o'}; paintNavigation()", ctx);
   assert.deepEqual(Array.from(nav.innerHTML.matchAll(/data-page="([^"]+)"/g), match => match[1]),
-    ['Home', 'Tasks', 'Conversations', 'Automations', 'Agents']);
+    ['Home', 'Tasks', 'Conversations', 'Automations', 'Agents', 'Version Control']);
+  assert.match(nav.innerHTML, /<\/section><\/div><button data-page="Version Control"/);
   vm.runInNewContext("paintNavigation=()=>{}; update=()=>{};", ctx);
   ctx.bindNavDivider();
   divider.onpointerdown({
