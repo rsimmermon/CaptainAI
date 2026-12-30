@@ -45,7 +45,7 @@ export function commandFor(
       'stream-json',
       '--verbose',
       '--permission-mode',
-      worker ? 'acceptEdits' : 'dontAsk',
+      worker && native === 'default' ? 'auto' : worker ? 'manual' : 'dontAsk',
     ];
     if (!worker) args.push('--strict-mcp-config', '--tools', files.some((f) => !f.image) ? 'Read' : '');
     const directories = new Set(files.filter((f) => !f.image).map((f) => dirname(f.path)));
@@ -56,12 +56,13 @@ export function commandFor(
     if (a.Model) args.push('--model', a.Model);
     if (a.Effort) args.push('--effort', a.Effort);
     if (sessionMode && !args.includes('--input-format')) args.push('--input-format', 'stream-json');
-    if (worker && native !== 'default') {
-      args[args.indexOf('--permission-mode') + 1] = 'default';
-      args.push('--permission-prompt-tool', 'stdio', '--strict-mcp-config', '--safe-mode',
-        '--tools', native === 'files' ? 'Read,Glob,Grep,Edit,Write' : 'Read,Glob,Grep,Bash,Edit,Write', '--settings',
-        JSON.stringify({ permissions: { ask: ['Bash', 'Edit', 'Write'] } }));
-      if (native === 'files') args.push('--restricted');
+    if (worker) {
+      args.push('--permission-prompts', 'host', '--permission-prompt-tool', 'stdio');
+      if (native !== 'default') {
+        args.push('--settings', JSON.stringify({ permissions: { ask: ['Bash', 'Edit', 'Write'] } }));
+        if (native === 'files') args.push('--restricted', '--strict-mcp-config', '--safe-mode',
+          '--tools', 'Read,Glob,Grep,Edit,Write');
+      }
     }
   } else if (a.Engine === 'Codex') {
     executable = 'codex';

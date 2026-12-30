@@ -77,3 +77,4 @@ if (mac) {
   }
 }
 console.log('Packaged app: ' + app);
+if (mac) execFileSync(process.execPath, [path.join(__dirname, 'mac-installer.cjs'), out], { stdio: 'inherit' });

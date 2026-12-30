@@ -397,8 +397,8 @@ function showGuardrails(target) {
       target.ReceiverPaired ? 'Credential issued. Waiting for receiver contact.' : 'No receiver paired.') +
     '</p><button type="button" class="outline" id="receiver-setup">Receiver setup</button></fieldset>' +
     '<fieldset><legend>Worker permissions</legend>' +
-    select('native', 'Provider approval requests', [['default','Provider defaults'],['ask','Ask me once per request'],['block','Decline requests'],['files','Restricted file tools · Claude workers']], p.native || 'default') +
-    '<p>Codex reviews untrusted commands. Claude asks for Bash, Edit and Write. Restricted file tools confine Claude workers to workspace reads and approved edits, with shell tools disabled.</p></fieldset>' +
+    select('native', 'Provider approval requests', [['default','Provider defaults · Claude auto review'],['ask','Ask me for Bash, Edit and Write'],['block','Decline requests'],['files','Restricted file tools · Claude workers']], p.native || 'default') +
+    '<p>Claude workers use provider auto review for routine commands and send permission requests to Needs You. Ask mode requires approval for Bash, Edit and Write. Restricted file tools confine Claude workers to workspace reads and approved edits, with shell tools disabled. Codex reviews untrusted commands when Ask mode is selected.</p></fieldset>' +
     '<fieldset><legend>Run limits</legend><p>Zero disables a limit. Daily limits pause new turns and reset at midnight UTC.</p>' +
     limit('failureLimit', 'Pause a task after repeated worker failures') +
     limit('dailyTokens', 'Reported tokens per office per day') + limit('agentDailyTokens', 'Reported tokens per agent per day') +

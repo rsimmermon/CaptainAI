@@ -21,6 +21,7 @@ function folders() {
       [
         ...(process.env.PATH || '').split(delimiter),
         join(homedir(), '.local', 'bin'),
+        join(homedir(), '.bun', 'bin'),
         ...(process.platform === 'darwin' ? ['/opt/homebrew/bin', '/usr/local/bin'] : []),
       ]
         .map((v) => v.replace(/^"|"$/g, ''))
@@ -80,8 +81,8 @@ function nvmExecutable(name: string) {
 // npm launchers use /usr/bin/env node. Keep the runtime local to this child.
 export function engineEnv(executable: string) {
   const bin = dirname(executable);
-  if (windows || dirname(dirname(bin)) !== join(nvmRoot(), 'versions', 'node')) return process.env;
-  return { ...process.env, PATH: [bin, process.env.PATH].filter(Boolean).join(delimiter) };
+  const nvmBin = !windows && dirname(dirname(bin)) === join(nvmRoot(), 'versions', 'node') ? [bin] : [];
+  return { ...process.env, PATH: [...new Set([...nvmBin, ...folders()])].join(delimiter) };
 }
 
 export function launcher(engine: Engine): Launcher | undefined {

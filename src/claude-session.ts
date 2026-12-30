@@ -98,9 +98,10 @@ function connect(
       requests.set(id, request);
       const signal = AbortSignal.any([approvals.signal, request.signal]);
       const detail = 'Allow Claude ' + req?.tool_name + ' once in ' + cwd + '?\n' + JSON.stringify(req?.input);
-      const ask = (pending.session.native === 'ask' || pending.session.native === 'files') &&
-        pending.worker && req?.subtype === 'can_use_tool' &&
-        ['Bash','Edit','Write'].includes(req.tool_name) && req.input && detail.length <= 16000;
+      const ask = pending.worker && pending.session.native !== 'block' &&
+        req?.subtype === 'can_use_tool' && typeof req.tool_name === 'string' &&
+        req.tool_name.length > 0 && req.input !== undefined && detail.length <= 16000 &&
+        (pending.session.native !== 'files' || ['Read', 'Glob', 'Grep', 'Edit', 'Write'].includes(req.tool_name));
       void Promise.resolve(ask ? pending.session.approve?.(detail, signal) : false).then(allow => {
         if (allow && !signal.aborted && active === pending) approved.add(req.tool_use_id);
         if (!closed && active === pending && !signal.aborted) child.stdin.write(JSON.stringify({

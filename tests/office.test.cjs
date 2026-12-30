@@ -135,6 +135,18 @@ test('managed Codex and Claude return a one-time decision on the live tool reque
       assert.equal(tokens,18);
     } finally { clearTimeout(timeout); releaseSession(key); releaseClaude(key); controller.abort(); }
   }
+  for (const native of ['default', 'block']) {
+    const controller = new AbortController(), key = 'Claude-' + native;
+    let requests = 0;
+    const session = {key, keepWarm:false, native, record() {}, unavailable() {},
+      approve:async () => { requests++; return true; }};
+    try {
+      const value = await claudeTurn('Worker',process.execPath,[script,'Claude'],dir,session,
+        '{"type":"user"}\n',true,controller.signal,{usage(){},activity(){}});
+      assert.equal(value,native === 'default' ? 'allow' : 'deny');
+      assert.equal(requests,native === 'default' ? 1 : 0);
+    } finally { releaseClaude(key); controller.abort(); }
+  }
 });
 
 test('steering reaches the selected live turn while Send stays queued', async t => {
@@ -585,6 +597,28 @@ test('CLI presets preserve model and effort as individual arguments', () => {
   const worker = commandFor({ Engine: 'Claude', Model: '', Effort: '' }, '.', 'prompt', true);
   assert.ok(manager.args.includes('--strict-mcp-config'));
   assert.equal(worker.args.includes('--strict-mcp-config'), false);
+  assert.equal(worker.args[worker.args.indexOf('--permission-mode') + 1], 'auto');
+  assert.deepEqual(worker.args.slice(worker.args.indexOf('--permission-prompts'),
+    worker.args.indexOf('--permission-prompts') + 4),
+    ['--permission-prompts','host','--permission-prompt-tool','stdio']);
+  const ask = commandFor({ Engine: 'Claude', Model: '', Effort: '' }, '.', 'prompt', true, [], true, 'ask');
+  assert.equal(ask.args[ask.args.indexOf('--permission-mode') + 1], 'manual');
+  assert.equal(ask.args.includes('--safe-mode'), false);
+  assert.equal(ask.args.includes('--strict-mcp-config'), false);
+  assert.equal(ask.args.includes('--tools'), false);
+});
+
+test('agent child processes can find Bun installed in the user home', { skip: process.platform === 'win32' }, t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-bun-'));
+  t.after(() => fs.rmSync(home,{recursive:true,force:true}));
+  const bin = path.join(home,'.bun','bin');
+  fs.mkdirSync(bin,{recursive:true});
+  fs.writeFileSync(path.join(bin,'bun'),'#!/bin/sh\n', {mode:0o755});
+  const found = require('node:child_process').execFileSync(process.execPath,
+    ['-e', "const {execFileSync}=require('node:child_process'); const {engineEnv}=require(process.argv[1]); process.stdout.write(execFileSync('sh',['-c','command -v bun'],{env:engineEnv(process.execPath),encoding:'utf8'}));",
+      path.resolve(__dirname,'../dist/catalog.js')],
+    {env:{...process.env,HOME:home,PATH:'/usr/bin:/bin'},encoding:'utf8'}).trim();
+  assert.equal(found,path.join(bin,'bun'));
 });
 
 test('Claude orchestrator drops a saved broad-tool session and uses the office checkpoint', async (t) => {
