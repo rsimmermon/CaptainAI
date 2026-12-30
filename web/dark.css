@@ -1,0 +1,98 @@
+:root[data-theme="dark"] {
+  --app-surface: #202a28;
+  --app-raised: #283531;
+  --app-soft: #2a3933;
+  --app-muted: #afc2b8;
+  --app-control: #42574b;
+  --app-action: #bde696;
+  --app-action-ink: #17271f;
+}
+
+:root[data-theme="dark"] :is(main > header, .appearance-menu summary, .appearance-options,
+  .pr-filter-menu summary, .pr-filter-popup, .pr-results, .pager-size select,
+  .outline, .floor, .composer, .card, .timeline, .task, .automation-card,
+  .office-card, dialog, dialog input, dialog select, dialog textarea,
+  .roster-search, .roster-card, .roster-stats span) {
+  background: var(--app-surface);
+  color: #e2ebe7;
+}
+:root[data-theme="dark"] :is(.pr-filter-popup input, .pr-filter-popup select,
+  .pager-size select, .roster-search, dialog input, dialog select, dialog textarea,
+  .session-input textarea, .question-card textarea) {
+  background: #182320;
+  color: #e2ebe7;
+  border-color: var(--app-control);
+}
+:root[data-theme="dark"] :is(.pr-filter-menu summary, .pr-filter-popup input,
+  .pr-filter-popup select, .pr-author-me, .pager-size select, .outline,
+  .appearance-menu summary, .appearance-options, .roster-card, .roster-stats span,
+  .roster-search, dialog input, dialog select, dialog textarea) {
+  border-color: var(--app-control);
+}
+:root[data-theme="dark"] :is(.sub, .micro, .composehead small, .composefoot,
+  .column h2 span, .task small, .card dt, .event time, .event small, .empty,
+  .pr-filter-summary, .pr-filter-popup label, .pr-results small, .pager,
+  .pr-branch-arrow, .roster-who > span, .roster-note, .roster-context,
+  .rule-settings p, .rule-settings small, .task-details dt) {
+  color: var(--app-muted);
+}
+:root[data-theme="dark"] header b { color: #879d90; }
+:root[data-theme="dark"] .appearance-options label:hover { background: var(--app-soft); }
+:root[data-theme="dark"] .pr-author-me,
+:root[data-theme="dark"] .pr-branch,
+:root[data-theme="dark"] .card-actions button,
+:root[data-theme="dark"] .roster-task,
+:root[data-theme="dark"] .rule-settings {
+  background: var(--app-soft);
+  color: #e2ebe7;
+  border-color: var(--app-control);
+}
+:root[data-theme="dark"] .pr-label:not([style]) {
+  background: var(--app-soft);
+  color: #e2ebe7;
+  border-color: var(--app-control);
+}
+:root[data-theme="dark"] .pr-status { background: #34423b; color: #e2ebe7; }
+:root[data-theme="dark"] .pr-status.open { background: #214431; color: #b3edc5; }
+:root[data-theme="dark"] .pr-status.merged { background: #3c3051; color: #e2cbfa; }
+:root[data-theme="dark"] .pr-status.closed { background: #4a302b; color: #ffd0c2; }
+:root[data-theme="dark"] :is(.pager-pages button:hover:not(:disabled), .pager-pages button.active) {
+  background: var(--app-soft);
+  color: #e2ebe7;
+  border-color: var(--app-control);
+}
+:root[data-theme="dark"] :is(.primary, .card-actions [data-session],
+  #rule-week .rule-check:has(:checked)) {
+  background: var(--app-action);
+  color: var(--app-action-ink);
+}
+:root[data-theme="dark"] .card-actions [data-session]:hover { background: #d4f3b4; }
+:root[data-theme="dark"] .card-actions :is([data-delete], [data-rule-delete]) { color: #ffaca1; }
+:root[data-theme="dark"] .card-actions :is([data-delete], [data-rule-delete]):hover { background: #4a302b; }
+:root[data-theme="dark"] .card-actions button:hover { background: #3a5141; }
+:root[data-theme="dark"] .surface {
+  background-color: #23312a;
+  background-image: linear-gradient(#344a3a70 1px, transparent 1px),
+    linear-gradient(90deg, #344a3a70 1px, transparent 1px),
+    radial-gradient(#46604d 1px, transparent 1px);
+}
+:root[data-theme="dark"] .bounds { border-color: #506b56; }
+:root[data-theme="dark"] .bounds i { border-color: #76977b; }
+:root[data-theme="dark"] .avatar { background: #3a5138; color: #d7efbd; }
+:root[data-theme="dark"] .board::-webkit-scrollbar-track { background: #202d27; }
+:root[data-theme="dark"] .board::-webkit-scrollbar-thumb { background: #5c7566; border-color: #202d27; }
+:root[data-theme="dark"] .roster-lead { background: #253a2d; border-color: #45634a; }
+:root[data-theme="dark"] .roster-card .session-status { background: #34443b; }
+:root[data-theme="dark"] .roster-card .session-status[data-state='Needs You'] { color: #f4cc89; background: #473820; }
+:root[data-theme="dark"] .roster-card .session-status:is([data-state='Working'], [data-state='Compacting']) {
+  color: #a8e4bc; background: #224333;
+}
+:root[data-theme="dark"] .ctx-track { background: #35483c; }
+:root[data-theme="dark"] .roster-task { border-color: var(--app-control); }
+:root[data-theme="dark"] .lead-tag { background: #514527; color: #f2dfaa; }
+:root[data-theme="dark"] #cancel-task:not([hidden]) { background: var(--app-surface); color: #ffaca1; border-color: #76534f; }
+:root[data-theme="dark"] #cancel-task:hover { background: #4a302b; }
+:root[data-theme="dark"] #formerror { color: #ffaaa0; }
+:root[data-theme="dark"] .office-current { color: #b9e7c3; background: #294a36; }
+:root[data-theme="dark"] .question-card .primary { background: var(--app-action); color: var(--app-action-ink); }
+:root[data-theme="dark"] .session .question-card .primary { background: var(--accent); color: var(--bg); }

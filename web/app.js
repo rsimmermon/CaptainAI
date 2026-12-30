@@ -63,6 +63,10 @@ async function connect() {
     for (const node of document.querySelectorAll('[data-since]'))
       node.textContent = elapsed(Date.now() - Date.parse(node.dataset.since));
   }, 1000);
+  setInterval(() => {
+    for (const node of document.querySelectorAll('[data-pr-opened]'))
+      node.textContent = relativeAge(node.dataset.prOpened);
+  }, 60000);
 }
 function toast(msg) {
   $('#toast').textContent = msg;
@@ -1389,6 +1393,28 @@ function bindHomeDivider() {
   });
   homeObserver.observe(group);
 }
+function relativeAge(timestamp, now = Date.now()) {
+  const ms = Math.max(0, now - Date.parse(timestamp));
+  if (!Number.isFinite(ms)) return 'unknown time';
+  const minutes = Math.floor(ms / 60000);
+  if (minutes < 1) return 'just now';
+  const units = minutes < 60 ? ['minute', minutes]
+    : minutes < 1440 ? ['hour', Math.floor(minutes / 60)]
+    : minutes < 10080 ? ['day', Math.floor(minutes / 1440)]
+    : minutes < 43200 ? ['week', Math.floor(minutes / 10080)]
+    : minutes < 525600 ? ['month', Math.floor(minutes / 43200)]
+    : ['year', Math.floor(minutes / 525600)];
+  return units[1] + ' ' + units[0] + (units[1] === 1 ? '' : 's') + ' ago';
+}
+function prLabelStyle(color) {
+  if (typeof color !== 'string' || !/^[0-9a-f]{6}$/i.test(color)) return '';
+  const channels = [0, 2, 4].map(offset => {
+    const value = parseInt(color.slice(offset, offset + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+  return ' style="--pr-label-bg:#' + color + ';--pr-label-ink:' + (luminance > 0.179 ? '#000' : '#fff') + '"';
+}
 function pullRequestRow(pr) {
   const status = pr.state === 'MERGED' ? 'Merged' : pr.state === 'CLOSED' ? 'Closed' : pr.isDraft ? 'Draft' : 'Open';
   const author = pr.author?.login ? '@' + pr.author.login : 'Unknown author';
@@ -1396,11 +1422,15 @@ function pullRequestRow(pr) {
     ? '<a href="' + esc(pr.url) + '" target="_blank" rel="noopener noreferrer">' + esc(pr.title) + '</a>'
     : esc(pr.title);
   const labels = (pr.labels?.nodes || []).filter(Boolean).map(label =>
-    '<span class="pr-label">' + esc(label.name) + '</span>').join('');
-  return '<li><div>' + name + '<small>#' + esc(pr.number) + ' · ' + esc(author) + ' · opened ' +
-    esc(new Date(pr.createdAt).toLocaleDateString()) + '</small><small class="pr-branches">Source: ' +
-    esc(pr.headRefName) + ' → Target: ' + esc(pr.baseRefName) + '</small>' +
-    (labels ? '<div class="pr-labels" aria-label="Labels">' + labels + '</div>' : '') +
+    '<span class="pr-label"' + prLabelStyle(label.color) + '>' + esc(label.name) + '</span>').join('');
+  return '<li><div class="pr-main"><div class="pr-title-line">' + name +
+    (labels ? ' <span class="pr-labels" aria-label="Labels">' + labels + '</span>' : '') +
+    '</div><small>#' + esc(pr.number) + ' · ' + esc(author) + ' · opened <time datetime="' +
+    esc(pr.createdAt) + '" data-pr-opened="' + esc(pr.createdAt) + '" title="' +
+    esc(new Date(pr.createdAt).toLocaleString()) + '">' + esc(relativeAge(pr.createdAt)) +
+    '</time></small><small class="pr-branches"><span class="pr-branch" title="Source branch">' +
+    esc(pr.headRefName) + '</span><span class="pr-branch-arrow">→</span>' +
+    '<span class="pr-branch" title="Target branch">' + esc(pr.baseRefName) + '</span></small>' +
     '</div><span class="pr-status ' + status.toLowerCase() + '">' + status + '</span></li>';
 }
 function mountPullRequests(panel, target) {
@@ -1410,20 +1440,33 @@ function mountPullRequests(panel, target) {
   const results = panel.querySelector('.pr-results');
   const pager = panel.querySelector('.pr-pager');
   const filters = panel.querySelector('.pr-filters');
-  const state = filters.querySelector('select');
-  const mine = filters.querySelector('input');
+  const menu = filters.querySelector('.pr-filter-menu');
+  const form = menu.querySelector('form');
+  const state = form.querySelector('[name="state"]');
+  const author = form.querySelector('[name="author"]');
+  const draft = form.querySelector('[name="draft"]');
+  const summary = menu.querySelector('.pr-filter-summary');
   const refresh = panel.querySelector('.pr-refresh');
+  let applied = { state: 'open', author: '', draft: 'all' };
   let page = 1;
   let perPage = 25;
   let generation = 0;
+  function describeFilters() {
+    const labels = [applied.state === 'all' ? 'All states' :
+      applied.state[0].toUpperCase() + applied.state.slice(1)];
+    if (applied.author) labels.push(applied.author.startsWith('@') ? applied.author : '@' + applied.author);
+    if (applied.draft !== 'all') labels.push(applied.draft === 'draft' ? 'Draft' : 'Ready');
+    summary.textContent = labels.join(' · ');
+  }
+  describeFilters();
   async function load() {
     const request = ++generation;
     refresh.disabled = true;
     results.textContent = 'Loading pull requests…';
     pager.hidden = true;
     try {
-      const query = new URLSearchParams({office: target.ID, state: state.value, mine: mine.checked ? '1' : '0',
-        page: String(page), perPage: String(perPage)});
+      const query = new URLSearchParams({office: target.ID, state: applied.state, author: applied.author,
+        draft: applied.draft, page: String(page), perPage: String(perPage)});
       const data = await api(null, '/api/pull-requests?' + query);
       if (request !== generation || !panel.isConnected) return;
       filters.hidden = !data.isRepository;
@@ -1456,7 +1499,35 @@ function mountPullRequests(panel, target) {
       if (request === generation) refresh.disabled = false;
     }
   }
-  filters.onchange = () => { page = 1; void load(); };
+  menu.querySelector('summary').onclick = () => {
+    if (menu.open) return;
+    state.value = applied.state;
+    author.value = applied.author;
+    draft.value = applied.draft;
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    applied = { state: state.value, author: author.value.trim(), draft: draft.value };
+    page = 1;
+    menu.open = false;
+    describeFilters();
+    void load();
+  };
+  form.querySelector('.pr-author-me').onclick = () => { author.value = '@me'; author.focus(); };
+  form.querySelector('.pr-filter-reset').onclick = () => {
+    state.value = 'open';
+    author.value = '';
+    draft.value = 'all';
+    form.requestSubmit();
+  };
+  form.onkeydown = event => {
+    if (event.key === 'Escape') { menu.open = false; event.preventDefault(); }
+  };
+  function closeFilters(event) {
+    if (!panel.isConnected) { document.removeEventListener('pointerdown', closeFilters); return; }
+    if (!menu.contains(event.target)) menu.open = false;
+  }
+  document.addEventListener('pointerdown', closeFilters);
   refresh.onclick = load;
   void load();
 }
@@ -1559,9 +1630,17 @@ function render() {
   } else if (page === 'Version Control') {
     html = '<section id="pull-requests"><div class="title"><div><h1>Pull requests</h1><div class="sub pr-context">' +
       esc(office.Root) + '</div></div><button class="outline pr-refresh">Refresh</button></div>' +
-      '<div class="pr-filters"><label>State <select><option value="open">Open</option><option value="closed">Closed</option>' +
-      '<option value="merged">Merged</option><option value="all">All states</option></select></label>' +
-      '<label><input type="checkbox"> Authored by me</label></div><div class="pr-results" aria-live="polite"></div>' +
+      '<div class="pr-filters"><details class="pr-filter-menu"><summary>Filters <span class="pr-filter-summary">Open</span></summary>' +
+      '<form class="pr-filter-popup"><label>State<select name="state"><option value="open">Open</option>' +
+      '<option value="closed">Closed</option><option value="merged">Merged</option><option value="all">All states</option></select></label>' +
+      '<label>Author <span class="pr-author-input"><input name="author" type="text" autocomplete="off" ' +
+      'placeholder="Username or @me" pattern="@me|@?[A-Za-z0-9][A-Za-z0-9-]*(\\[bot\\])?" ' +
+      'title="Enter a GitHub username or @me"><button type="button" class="pr-author-me">Me</button></span></label>' +
+      '<label>Draft status<select name="draft"><option value="all">Any</option><option value="draft">Draft</option>' +
+      '<option value="ready">Ready for review</option></select></label>' +
+      '<div class="pr-filter-actions"><button type="button" class="outline pr-filter-reset">Reset</button>' +
+      '<button type="submit" class="primary">Apply filters</button></div></form></details></div>' +
+      '<div class="pr-results" aria-live="polite"></div>' +
       '<div class="pager pr-pager" hidden></div></section>';
   } else if (page === 'Automations') {
     html = automationPage();

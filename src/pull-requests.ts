@@ -4,8 +4,14 @@ import { engineEnv, localExecutable } from './catalog';
 
 const execute = promisify(execFile);
 
-export async function pullRequests(root: string, state: string, mine: boolean, page = 1, perPage = 25) {
+export async function pullRequests(root: string, state: string, author = '', draft = 'all', page = 1, perPage = 25) {
   if (!['open', 'closed', 'merged', 'all'].includes(state)) throw Error('Unknown pull request state.');
+  if (!['all', 'draft', 'ready'].includes(draft)) throw Error('Unknown pull request draft filter.');
+  const enteredAuthor = author.trim();
+  const requestedAuthor = /^@me$/i.test(enteredAuthor) ? '@me' : enteredAuthor.replace(/^@/, '');
+  if (requestedAuthor && requestedAuthor !== '@me' &&
+      !/^[a-z\d](?:[a-z\d-]{0,38})?(?:\[bot\])?$/i.test(requestedAuthor))
+    throw Error('Enter one GitHub username or @me for the author filter.');
   if (!Number.isSafeInteger(page) || page < 1 || ![25, 50, 100, 300].includes(perPage) ||
       page > Math.floor(Number.MAX_SAFE_INTEGER / perPage))
     throw Error('Choose a valid pull request page and page size.');
@@ -42,9 +48,10 @@ export async function pullRequests(root: string, state: string, mine: boolean, p
   const hostname = new URL(repo.url).hostname;
   const login = await run(['api', '--hostname', hostname, 'user', '--jq', '.login']);
   const [owner, name] = repo.nameWithOwner.split('/');
-  const fields = 'number title state isDraft author { login } createdAt url headRefName baseRefName labels(first: 100) { nodes { name } }';
+  const fields = 'number title state isDraft author { login } createdAt url headRefName baseRefName labels(first: 100) { nodes { name color } }';
   const states = state === 'all' ? '' : `states: [${state.toUpperCase()}], `;
-  const query = mine
+  const useSearch = !!requestedAuthor || draft !== 'all';
+  const query = useSearch
     ? `query($search: String!, $first: Int!, $after: String) {
         search(query: $search, type: ISSUE, first: $first, after: $after) {
           issueCount pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { ${fields} } }
@@ -58,7 +65,9 @@ export async function pullRequests(root: string, state: string, mine: boolean, p
         }
       }`;
   const searchState = state === 'all' ? '' : state === 'closed' ? ' is:closed -is:merged' : ` is:${state}`;
-  const search = `repo:${repo.nameWithOwner} is:pr author:${login}${searchState} sort:created-desc`;
+  const searchAuthor = requestedAuthor ? ` author:${requestedAuthor === '@me' ? login : requestedAuthor}` : '';
+  const searchDraft = draft === 'all' ? '' : ` draft:${draft === 'draft'}`;
+  const search = `repo:${repo.nameWithOwner} is:pr${searchAuthor}${searchState}${searchDraft} sort:created-desc`;
   const rows: unknown[] = [];
   let skip = (page - 1) * perPage;
   let after: string | null = null;
@@ -67,15 +76,15 @@ export async function pullRequests(root: string, state: string, mine: boolean, p
     // GraphQL connections allow at most 100 nodes per request. Walk cursors to the requested page.
     const first = Math.min(100, skip || perPage - rows.length);
     const args = ['api', 'graphql', '--hostname', hostname, '-f', `query=${query}`, '-F', `first=${first}`];
-    if (mine) args.push('-f', `search=${search}`);
+    if (useSearch) args.push('-f', `search=${search}`);
     else args.push('-f', `owner=${owner}`, '-f', `name=${name}`);
     if (after) args.push('-f', `after=${after}`);
     const result = JSON.parse(await run(args));
     if (result.errors?.length) throw Error('GitHub could not load pull requests: ' + result.errors[0].message);
-    const connection = mine ? result.data?.search : result.data?.repository?.pullRequests;
+    const connection = useSearch ? result.data?.search : result.data?.repository?.pullRequests;
     if (!connection) throw Error('GitHub did not return pull requests for this repository.');
-    total = mine ? connection.issueCount : connection.totalCount;
-    if (mine && total > 1000 && page * perPage > 1000)
+    total = useSearch ? connection.issueCount : connection.totalCount;
+    if (useSearch && total > 1000 && page * perPage > 1000)
       throw Error('GitHub search can only page through the first 1,000 matching pull requests.');
     if (skip) skip -= connection.nodes.length;
     else rows.push(...connection.nodes);

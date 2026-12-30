@@ -13,6 +13,8 @@ npm start
 
 When no office is selected, CaptainAI shows an office chooser. New office setup guides you through choosing an existing project folder, setting the orchestrator's avatar, name, engine, model and reasoning effort, then naming and reviewing the office. The desktop setup includes a folder picker; on a paired phone, enter the host folder's absolute path. The CaptainAI button opens **Manage Offices** in a focused popup. **Currently displayed** identifies the office in the launching window. Cancel or open that same office to return to the current view. Opening a different office lets you replace the office in that window or open an additional workspace window. Both windows share the same host. The popup also lets you rename an office, edit its orchestrator, or delete it. Deletion requires typing the office name and removes CaptainAI's saved board, conversation, automation, queue and uploaded attachments for that office. The project folder and dedicated agent worktrees remain on disk. An office with a run in progress cannot be deleted until that run finishes.
 
+Use the **Appearance** button (◐) in the header to choose **System**, **Light**, or **Dark**. The choice takes effect across the office views, dialogs, and open desktop windows. System follows the device appearance. Each desktop or phone browser keeps its own choice locally.
+
 `npm run package` produces the native desktop distribution in `release/<platform>-<architecture>/`. Run it on each target operating system and architecture. Distribute the whole Windows or Linux folder. On macOS, it also creates a versioned DMG in `release/` with CaptainAI.app and an Applications shortcut. The macOS build uses local ad-hoc signing. Distribution certificates and notarization are outside this build. On Linux, run `./install-launcher.sh` from the extracted release folder to add CaptainAI to your application menu. Run it again if you move the folder.
 
 On Apple Silicon, open `release/CaptainAI-<version>-mac-arm64.dmg` and drag CaptainAI to Applications. The unpacked bundle is also available at `release/darwin-arm64/CaptainAI.app`. Build from a clean release revision before installing.
@@ -25,7 +27,7 @@ On Windows, run `npm run installer:win` to build the per-user Squirrel installer
 ## Work in an office
 
 - **Home** shows an empty floor and a composer for the orchestrator.
-- **Version Control** lists up to 50 pull requests for the office repository and shows the GitHub account used by the host. Install GitHub CLI on the host and sign in with `gh auth login`. Filter by state or **Authored by me**, select a title to open the PR, or use **Refresh** to reload the list.
+- **Version Control** pages through the office repository's pull requests and shows the GitHub account used by the host. Each row shows colored repository labels after the title, relative opened time, and source and target branch chips. Use **Filters** to choose state, author (a GitHub username or `@me`), and draft status. The pager shows the matching count and offers 25, 50, 100, or 300 rows per page. Select a title to open the PR, or use **Refresh** to reload the list. Install GitHub CLI on the host and sign in with `gh auth login`. Filtered searches use GitHub search, which limits navigation to the first 1,000 matches; the list reports that limit if you request a page beyond it.
 - **Tasks** organizes cards into To-Do, In-Progress, Blocked, Needs-Input and Done. Open a card to edit its brief, status or assignee.
 - **Conversations** shows operator messages, handoffs, results, questions and failures in order. Linked cards open the associated task.
 - **Agents** configures each CLI, model, thinking level, role description and goals. Choose a role template to fill the description and goals, then edit either field. Both appear on the agent card and in the session. The orchestrator panel and worker cards show status and the percentage of the model context window used. Expand Agents in the navigation to search names and recent notes or open a session. A Codex or Claude agent shows Sleeping when its saved session has no live process. Opening a session window reads the office transcript without waking the agent.
@@ -77,6 +79,8 @@ The state directory holds `offices.json` (rosters, boards, queues, questions and
 ## Verification
 
 `npm test` compiles the TypeScript host and exercises pairing, office isolation, orchestrator protection, dispatch, context reporting, persistence and final board review using a deterministic runner. Set `CAPTAIN_TEST_CLI=1` to run that workflow through a real child process with a local fixture CLI. Both modes run without AI credentials.
+
+For display changes, run `npm run test:display` in a desktop session. It opens an isolated Electron office with sample PRs, checks Home, Tasks, Conversations, Automations, Agents, and Version Control at desktop and phone widths in light and dark mode, and writes screenshots to a temporary folder. Review the screenshots and any edited dialogs or menus in both modes.
 
 ## Opening files and links
 

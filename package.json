@@ -10,6 +10,7 @@
     "start": "npm run build && electron .",
     "host": "npm run build && node dist/host.js",
     "test": "npm run build && node tests/office.test.cjs",
+    "test:display": "npm run build && electron scripts/theme-smoke.cjs",
     "package": "npm run build && node scripts/package.cjs",
     "installer:win": "npm run build && node scripts/windows-installer.cjs"
   },

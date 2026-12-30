@@ -41,8 +41,7 @@
   --m-other: #8b949e;
 }
 
-@media (prefers-color-scheme: dark) {
-  .session {
+:root[data-theme="dark"] .session {
     --bg: #151b1d;
     --surface: #1d2528;
     --surface-2: #243033;
@@ -62,7 +61,6 @@
     --ok: #6bc07e;
     --ok-soft: #16301c;
     --term-bg: #080c0e;
-  }
 }
 
 .chat-md-p {

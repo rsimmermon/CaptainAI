@@ -27,6 +27,15 @@
     button { background: #193e35; color: white; border: 0; border-radius: 7px; min-width: 96px; padding: 9px 20px; font: 600 14px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
     button:hover { background: #295949; }
     button:focus-visible { outline: 3px solid #81ac60; outline-offset: 3px; }
+    @media (prefers-color-scheme: dark) {
+      html { color-scheme: dark; background: #151c1b; color: #e2ebe7; }
+      header { background: #111b1b; }
+      p, dt { color: #afc2b8; }
+      dl { background: #202a28; border-color: #42574b; }
+      dl div + div { border-color: #34443f; }
+      button { background: #bde696; color: #17271f; }
+      button:hover { background: #d4f3b4; }
+    }
   </style>
   <script defer src="install-complete.js"></script>
 </head>

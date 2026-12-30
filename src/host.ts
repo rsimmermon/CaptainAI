@@ -19,6 +19,7 @@ const files: Record<string, string> = {
   'icon-512.png': 'image/png',
   'index.html': 'text/html',
   'style.css': 'text/css',
+  'theme.js': 'text/javascript',
   'question-card.js': 'text/javascript',
   'automations.js': 'text/javascript',
   'pager.js': 'text/javascript',
@@ -26,6 +27,7 @@ const files: Record<string, string> = {
   'markdown.js': 'text/javascript',
   'katex.min.js': 'text/javascript',
   'chat.css': 'text/css',
+  'dark.css': 'text/css',
   'favicon-32.png': 'image/png',
   'manifest.webmanifest': 'application/manifest+json',
 };
@@ -174,8 +176,9 @@ export async function startHost(options: HostOptions, runner?: Runner) {
           if (!office) throw Error('Unknown office.');
           const page = params.has('page') ? Number(params.get('page')) : 1;
           const perPage = params.has('perPage') ? Number(params.get('perPage')) : 25;
+          const author = params.get('author') || (params.get('mine') === '1' ? '@me' : '');
           res.end(JSON.stringify(await pullRequests(office.Root, params.get('state') || 'open',
-            params.get('mine') === '1', page, perPage)));
+            author, params.get('draft') || 'all', page, perPage)));
           return;
         }
         if (path.startsWith('/api/output/') && req.method === 'GET') {

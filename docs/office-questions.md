@@ -18,7 +18,7 @@ An ordinary worker clarification first goes to the orchestrator for a bounded re
 
 For blocking questions, the requesting task enters **Needs-Input** and releases the office execution slot. The agent reads **Needs You** when operator input is required. Independent work can run. An informational question can remain open while the requester continues working. Multiple blocking questions on one task must all resolve before it is eligible to continue.
 
-The current host starts one CLI process per turn and closes its input after sending the prompt. The host supports a structured question result that ends the turn. On answer, the host queues a continuation for the originating agent with its task, checkpoint, original question, and answer. Codex, Claude and custom commands receive answers in a new turn. The host records a provider request ID when supplied. Plan and permission cards record a decision about the described scope. Native CLI permission prompts require a live provider channel, which these adapters do not expose.
+The host supports a structured question result that ends a turn. On answer, it queues a continuation for the originating agent with its task, checkpoint, original question, and answer. Codex and Claude retain provider sessions between turns; custom commands run for each turn. The host records a provider request ID when supplied. Plan and permission cards record a decision about the described scope. Supported live Codex and Claude permission callbacks can present a native request to the operator and return the decision to the waiting provider turn.
 
 ## Persistence and delivery
 

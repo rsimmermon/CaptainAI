@@ -24,6 +24,9 @@ contextBridge.exposeInMainWorld('captainClipboard', {
 contextBridge.exposeInMainWorld('captainFolders', {
   chooseRepository: () => ipcRenderer.invoke('office:choose-repository'),
 });
+contextBridge.exposeInMainWorld('captainAppearance', {
+  setTheme: (choice: string) => ipcRenderer.invoke('appearance:set', choice),
+});
 
 ipcRenderer.on('office:properties', () => document.dispatchEvent(new Event('captain-office-properties')));
 

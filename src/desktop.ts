@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, screen, shell } from 'electron';
 import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { join, dirname, basename, extname } from 'node:path';
@@ -239,6 +239,10 @@ else {
       if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(pngIcon);
       const options = config(app.getPath('userData'), process.cwd());
       host = await startHost(options);
+      ipcMain.handle('appearance:set', (event, choice: string) => {
+        if (!trustedWindow(event) || !['system', 'light', 'dark'].includes(choice)) return;
+        nativeTheme.themeSource = choice as 'system' | 'light' | 'dark';
+      });
       ipcMain.handle('office:choose-repository', async (event) => {
         const owner = trustedWindow(event);
         if (!owner) return null;

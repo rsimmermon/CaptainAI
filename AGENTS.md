@@ -20,8 +20,8 @@ CaptainAI is a local-first desktop workspace for supervising AI coding agents. A
 | `src/worktree.ts`, `src/attachments.ts` | Working directories and host-managed uploads |
 | `src/questions.ts`, `src/question-card.ts` | Question validation, answer types and shared answer cards |
 | `src/automations.ts` | Rule validation, conditions and schedule calculations |
-| `web/` | Shared desktop and phone interface, styles and bundled assets |
-| `tests/`, `scripts/` | Behavioral tests, native clipboard checks and platform packaging |
+| `web/` | Shared desktop and phone interface, appearance controls, styles and bundled assets |
+| `tests/`, `scripts/` | Behavioral and display tests, native clipboard checks and platform packaging |
 
 ## Implementation conventions
 
@@ -32,6 +32,8 @@ Reuse the shared Markdown renderer and question cards across views. Keep model c
 ## Development and verification
 
 Use Node.js 22.12 or newer. Install locked dependencies with `npm ci`, run the app with `npm start`, and run `npm test` before submitting changes. Use `npm run package` on each target platform to produce its native distribution. The desktop build workflow also exercises native clipboard behavior.
+
+Review UI changes in both light and dark mode at desktop and phone widths before submitting them.
 
 Keep local build artifacts in `release/` for the operator to install. Do not copy development builds into `~/Applications` or `/Applications`. Install an app there only when the operator explicitly requests it and the build comes from a clean, committed release revision.
 

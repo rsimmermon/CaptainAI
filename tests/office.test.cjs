@@ -39,9 +39,54 @@ test('Version Control checks the selected office folder before invoking GitHub C
   assert.equal((await fetch(endpoint + '&state=invalid', {headers})).status, 400);
   assert.equal((await fetch(endpoint + '&page=0', {headers})).status, 400);
   assert.equal((await fetch(endpoint + '&perPage=10', {headers})).status, 400);
+  assert.equal((await fetch(endpoint + '&draft=invalid', {headers})).status, 400);
+  assert.equal((await fetch(endpoint + '&author=bad%3Afilter', {headers})).status, 400);
   assert.equal((await fetch(origin + '/pager.js', {headers})).status, 200);
+  assert.equal((await fetch(origin + '/theme.js', {headers})).status, 200);
+  assert.equal((await fetch(origin + '/dark.css', {headers})).status, 200);
   const result = await fetch(endpoint + '&root=' + encodeURIComponent(process.cwd()), {headers});
   assert.deepEqual(await result.json(), {isRepository: false});
+});
+
+test('appearance preference switches every view and follows system changes only when selected', () => {
+  const vm = require('node:vm');
+  const values = new Map(), events = {}, menuEvents = {};
+  const radios = ['system', 'light', 'dark'].map(value => ({value,checked:false}));
+  const meta = {setAttribute(name,value) { this[name] = value; }};
+  const menu = {open:true,contains:()=>false,addEventListener:(name,fn)=>{menuEvents[name]=fn;}};
+  const media = {matches:true,addEventListener:(name,fn)=>{events['media:'+name]=fn;}};
+  const document = {documentElement:{dataset:{}},
+    querySelector:selector=>selector.startsWith('meta') ? meta : menu,
+    querySelectorAll:()=>radios,
+    addEventListener:(name,fn)=>{events[name]=fn;}};
+  const nativeChoices = [];
+  const window = {matchMedia:()=>media,addEventListener:(name,fn)=>{events['window:'+name]=fn;},
+    captainAppearance:{setTheme:choice=>{nativeChoices.push(choice); return Promise.resolve();}}};
+  const localStorage = {getItem:key=>values.get(key)||null,setItem:(key,value)=>values.set(key,value)};
+  const ctx = {document,window,localStorage};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/theme.js'), 'utf8'), ctx);
+  const theme = vm.runInNewContext('CaptainTheme', ctx);
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+  assert.equal(nativeChoices.at(-1), 'system');
+  assert.equal(meta.content, '#111b1b');
+  events.DOMContentLoaded();
+  assert.equal(radios[0].checked, true);
+  menuEvents.change({target:{name:'captain-theme',value:'light'}});
+  assert.equal(document.documentElement.dataset.theme, 'light');
+  assert.equal(values.get('captain-theme'), 'light');
+  assert.equal(nativeChoices.at(-1), 'light');
+  assert.equal(menu.open, false);
+  media.matches = false;
+  events['media:change']();
+  assert.equal(document.documentElement.dataset.theme, 'light');
+  theme.choose('system');
+  media.matches = true;
+  events['media:change']();
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+  values.set('captain-theme', 'light');
+  events['window:storage']({key:'captain-theme'});
+  assert.equal(document.documentElement.dataset.theme, 'light');
+  assert.equal(radios[1].checked, true);
 });
 
 test('pull requests page through GitHub results with branches, labels, and exact totals', async (t) => {
@@ -75,18 +120,23 @@ else {
   catalog.localExecutable = (name, ...args) => name === 'gh' ? gh : original(name, ...args);
   t.after(() => { catalog.localExecutable = original; fs.rmSync(dir, {recursive:true,force:true}); });
   const { pullRequests } = require('../dist/pull-requests');
-  const second = await pullRequests(dir, 'open', false, 2, 50);
+  const second = await pullRequests(dir, 'open', '', 'all', 2, 50);
   assert.equal(second.total, 125);
   assert.equal(second.rows.length, 50);
   assert.equal(second.rows[0].number, 51);
   assert.equal(second.rows[0].headRefName, 'feature');
   assert.equal(second.rows[0].baseRefName, 'main');
   assert.equal(second.rows[0].labels.nodes[0].name, 'needs-human');
-  const large = await pullRequests(dir, 'merged', true, 1, 300);
+  assert.equal(second.rows[0].labels.nodes[0].color, 'abcdef');
+  const large = await pullRequests(dir, 'merged', '@me', 'draft', 1, 300);
   assert.equal(large.rows.length, 125);
+  await pullRequests(dir, 'closed', 'jarstrong-wisecode', 'ready', 1, 25);
   const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
   assert.ok(calls.some(args => args.some(a => a.includes('states: [OPEN]'))));
-  assert.ok(calls.some(args => args.some(a => a.includes('author:rob is:merged'))));
+  assert.ok(calls.some(args => args.some(a => a.includes('nodes { name color }'))));
+  assert.ok(calls.some(args => args.some(a => a.includes('author:rob is:merged draft:true'))));
+  assert.ok(calls.some(args => args.some(a => a.includes('author:jarstrong-wisecode is:closed -is:merged draft:false'))));
+  await assert.rejects(pullRequests(dir, 'open', 'bad:qualifier'), /GitHub username/);
 });
 
 test('shared pager controls PR pages and page size, and PR details escape labels and branches', async () => {
@@ -102,15 +152,24 @@ test('shared pager controls PR pages and page size, and PR details escape labels
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/pager.js'), 'utf8'), ctx);
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
   const results = {}, pager = {hidden:true}, context = {}, refresh = {};
-  const filters = {hidden:false,querySelector:s=>s === 'select' ? state : mine};
-  const state = {value:'open'}, mine = {checked:false};
+  const state = {value:'open'}, author = {value:'',focus(){}}, draft = {value:'all'};
+  const filterSummary = {textContent:''}, summary = {};
+  const meButton = {}, resetButton = {};
+  const fields = new Map([['[name="state"]',state],['[name="author"]',author],['[name="draft"]',draft],
+    ['.pr-filter-reset',resetButton],['.pr-author-me',meButton]]);
+  const form = {querySelector:s=>fields.get(s)};
+  form.requestSubmit = () => form.onsubmit({preventDefault(){}});
+  const menu = {open:false,querySelector:s=>s === 'form' ? form : s === 'summary' ? summary : filterSummary};
+  const filters = {hidden:false,querySelector:()=>menu};
   const parts = new Map([['.pr-context',context],['.pr-results',results],['.pr-pager',pager],
     ['.pr-filters',filters],['.pr-refresh',refresh]]);
   const panel = {isConnected:true,querySelector:s=>parts.get(s),dataset:{}};
   const urls = [];
   const row = i => ({number:i,title:'PR '+i,state:'OPEN',isDraft:false,
     author:{login:'rob'},createdAt:'2026-01-01T00:00:00Z',url:'https://example.test/pr/'+i,
-    headRefName:'<feature>',baseRefName:'main',labels:{nodes:[{name:'needs-human <review>'}]}});
+    headRefName:'<feature>',baseRefName:'main',labels:{nodes:[
+      {name:'needs-human <review>',color:'abcdef'}, {name:'agent-cleared',color:'007700'},
+      {name:'unsafe',color:'bad;background:red'}]}});
   ctx.loadPrs = async (_,url) => {
     urls.push(url);
     const query = new URLSearchParams(url.split('?')[1]);
@@ -122,8 +181,17 @@ test('shared pager controls PR pages and page size, and PR details escape labels
   vm.runInNewContext('api=loadPrs', ctx);
   ctx.mountPullRequests(panel, {ID:'office',Root:'/repo'});
   await new Promise(setImmediate);
-  assert.match(results.innerHTML, /Source: &lt;feature&gt; → Target: main/);
+  assert.equal(filterSummary.textContent, 'Open');
+  assert.match(results.innerHTML, /<div class="pr-title-line"><a [^>]+>PR 1<\/a> <span class="pr-labels"/);
+  assert.match(results.innerHTML, /<span class="pr-branch" title="Source branch">&lt;feature&gt;<\/span><span class="pr-branch-arrow">→<\/span><span class="pr-branch" title="Target branch">main<\/span>/);
+  assert.doesNotMatch(results.innerHTML, /Source:|Target:/);
   assert.match(results.innerHTML, /needs-human &lt;review&gt;/);
+  assert.match(results.innerHTML, /--pr-label-bg:#abcdef;--pr-label-ink:#000/);
+  assert.match(results.innerHTML, /--pr-label-bg:#007700;--pr-label-ink:#fff/);
+  assert.doesNotMatch(results.innerHTML, /bad;background:red/);
+  assert.match(results.innerHTML, /opened <time datetime=/);
+  assert.equal(ctx.relativeAge('2026-01-01T00:00:00Z', Date.parse('2026-01-01T00:25:00Z')), '25 minutes ago');
+  assert.equal(ctx.relativeAge('2026-01-01T00:00:00Z', Date.parse('2026-01-03T00:00:00Z')), '2 days ago');
   assert.match(pager.innerHTML, /Showing 1 to 25 of 78 records/);
   assert.match(pager.innerHTML, /value="25" selected/);
   for (const size of [50, 100, 300]) assert.match(pager.innerHTML, new RegExp('value="' + size + '"'));
@@ -136,10 +204,20 @@ test('shared pager controls PR pages and page size, and PR details escape labels
   assert.match(urls.at(-1), /page=1&perPage=50/);
   assert.match(pager.innerHTML, /Showing 1 to 50 of 78 records/);
   state.value = 'merged';
-  filters.onchange();
+  author.value = 'jarstrong-wisecode';
+  draft.value = 'draft';
+  form.onsubmit({preventDefault(){}});
   await new Promise(setImmediate);
   assert.match(urls.at(-1), /state=merged/);
+  assert.match(urls.at(-1), /author=jarstrong-wisecode&draft=draft/);
   assert.match(urls.at(-1), /page=1&perPage=50/);
+  assert.equal(filterSummary.textContent, 'Merged · @jarstrong-wisecode · Draft');
+  meButton.onclick();
+  assert.equal(author.value, '@me');
+  resetButton.onclick();
+  await new Promise(setImmediate);
+  assert.match(urls.at(-1), /state=open&author=&draft=all/);
+  assert.equal(filterSummary.textContent, 'Open');
   vm.runInNewContext('CaptainPager.mount(emptyPager, {total:0,page:1,perPage:25,onPage(){},onPerPage(){}})',
     Object.assign(ctx, {emptyPager:{}}));
   assert.match(ctx.emptyPager.innerHTML, /Showing 0 to 0 of 0 records/);
