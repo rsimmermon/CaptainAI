@@ -465,6 +465,8 @@ function showGuardrails(target) {
     select('native', 'Provider approval requests', [['default','Provider defaults · Claude auto review'],['ask','Ask me for Bash, Edit and Write'],['block','Decline requests'],['files','Restricted file tools · Claude workers']], p.native || 'default') +
     '<p>Claude workers use provider auto review for routine commands and send permission requests to Needs You. Ask mode requires approval for Bash, Edit and Write. Restricted file tools confine Claude workers to workspace reads and approved edits, with shell tools disabled. Codex reviews untrusted commands when Ask mode is selected.</p></fieldset>' +
     '<fieldset><legend>Run limits</legend><p>Zero disables a limit. Daily limits pause new turns and reset at midnight UTC.</p>' +
+    select('interrupted', 'After a run is interrupted by closing or restarting the app', [['ask','Ask me whether to resume'],['resume','Resume automatically']], p.interrupted || 'ask') +
+    '<p>Resuming sends the agent back to the same turn in its saved session and tells it to check what is already done first. After two automatic attempts on one turn, or for a custom command, CaptainAI asks you.</p>' +
     limit('failureLimit', 'Pause a task after repeated worker failures') +
     limit('dailyTokens', 'Reported tokens per office per day') + limit('agentDailyTokens', 'Reported tokens per agent per day') +
     '<label>Estimated price per million tokens (US dollars, zero hides cost)<input type="number" min="0" step="any" required name="tokenPrice" value="' + esc(p.tokenPrice || 0) + '"></label>' +
@@ -480,7 +482,7 @@ function showGuardrails(target) {
     'Save guardrails', v => change({ Action: 'guardrails', OfficeID: target.ID, Revision: target.Revision,
       Guardrails: { version: 1, repository: v.repository, branch: v.branch, push: v.push, native: v.native,
         failureLimit: Number(v.failureLimit), dailyTokens: Number(v.dailyTokens), agentDailyTokens: Number(v.agentDailyTokens),
-        tokenPrice: Number(v.tokenPrice), verifyCommand: v.verifyCommand,
+        tokenPrice: Number(v.tokenPrice), interrupted: v.interrupted, verifyCommand: v.verifyCommand,
         verifyArgs: v.verifyArgs.split('\n').filter(Boolean) } }));
   document.querySelectorAll('[data-guard-resume]').forEach(b => b.onclick = async () => {
     try { await change({ Action: 'resumeGuardrail', OfficeID: target.ID, Revision: target.Revision, ID: b.dataset.guardResume });

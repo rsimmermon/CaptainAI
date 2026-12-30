@@ -12,6 +12,9 @@ export interface Guardrails {
   verifyArgs?: string[];
   // Operator's own estimate, in US dollars per million reported tokens.
   tokenPrice?: number;
+  // What the host does with a turn cut off by a restart: ask the operator, or
+  // send the agent back to it in the same session.
+  interrupted?: 'ask' | 'resume';
 }
 
 export const defaultGuardrails: Guardrails = {
@@ -41,9 +44,12 @@ export function guardrails(input: Partial<Guardrails> | undefined): Guardrails {
   const tokenPrice = input.tokenPrice ?? 0;
   if (typeof tokenPrice !== 'number' || !Number.isFinite(tokenPrice) || tokenPrice < 0 || tokenPrice > 100000)
     throw Error('Enter a token price of zero or more.');
+  const interrupted = input.interrupted ?? 'ask';
+  if (interrupted !== 'ask' && interrupted !== 'resume') throw Error('Choose what happens after an interrupted run.');
   return { version: 1, repository, branch, push: input.push!, native, failureLimit: input.failureLimit!,
     dailyTokens: input.dailyTokens!, agentDailyTokens: input.agentDailyTokens!,
-    ...(verifyCommand && { verifyCommand, verifyArgs }), ...(tokenPrice && { tokenPrice }) };
+    ...(verifyCommand && { verifyCommand, verifyArgs }), ...(tokenPrice && { tokenPrice }),
+    ...(interrupted === 'resume' && { interrupted }) };
 }
 
 export interface RefUpdate { old: string; next: string; ref: string }

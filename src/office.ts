@@ -45,6 +45,8 @@ interface OfficeQuestion extends Request {
   Created: string;
   State: 'review' | 'open' | 'answered' | 'cancelled';
   Source: Job;
+  // The interrupted job itself, so choosing Resume can queue it again as it was.
+  Recover?: Job;
   Answer?: { values: Answer[]; author: string; time: string; reference: string };
   Delivery?: 'waiting' | 'queued' | 'running' | 'delivered' | 'unconfirmed' | 'cancelled';
 }
@@ -102,6 +104,8 @@ interface Job {
   RunID?: string;
   TriageID?: string;
   RecoveryReview?: boolean;
+  // How many times the host has sent this job back after an interruption.
+  Resumed?: number;
   DeliveryIDs?: string[];
   Attachments?: Attachment[];
   MessageID?: string;
@@ -254,27 +258,56 @@ function requestTaskInput(o: Office, task: Task, handoff: boolean, message = '',
   o.Questions.push(q);
   questionEvent(o, q, o.Agents.find((a) => a.ID === o.Lead)!.Name, 'You', question);
 }
+const resumeNote = 'This turn was interrupted when the office host stopped. Check what is already done before repeating any action, then continue.\n\n';
+// Sends an interrupted job back to its agent, whose saved session still holds the turn.
+function resumeInterrupted(o: Office, job: Job) {
+  const task = o.Tasks.find((t) => t.ID === job.TaskID);
+  if (job.Kind === 'work' && task && task.Status === 'Needs-Input') task.Status = 'In-Progress';
+  for (const q of o.Questions.filter((q) => job.DeliveryIDs?.includes(q.ID))) q.Delivery = 'queued';
+  o.Queue.unshift({ ...job, RunID: undefined, MessageID: undefined, Resumed: (job.Resumed ?? 0) + 1,
+    Brief: job.Brief.startsWith(resumeNote) ? job.Brief : resumeNote + job.Brief });
+}
 function parkInterrupted(o: Office, job: Job) {
   const task = o.Tasks.find((t) => t.ID === job.TaskID);
   const triage = o.Questions.find((q) => q.ID === job.TriageID);
+  const agent = o.Agents.find((a) => a.ID === job.AgentID);
+  const name = agent?.Name || 'The agent';
+  const subject = task?.Title || job.Brief.replace(resumeNote, '').slice(0, 160);
+  // A provider session can pick the turn up again. A custom command starts from
+  // nothing, and a recovery check is not itself repeated.
+  const resumable = Boolean(agent) && agent!.Engine !== 'Custom' && !job.TriageID && !job.RecoveryReview &&
+    job.Kind !== 'compact' &&
+    (job.Kind !== 'work' || (task !== undefined && task.Status !== 'Done' && task.Assignee === job.AgentID));
+  // Two automatic attempts, then a person decides, so a host that keeps stopping cannot loop.
+  if (resumable && o.Guardrails?.interrupted === 'resume' && (job.Resumed ?? 0) < 2) {
+    resumeInterrupted(o, job);
+    event(o, 'Host', 'You', name + ' was interrupted while working on “' + subject +
+      '” because the app closed or restarted. Resuming automatically in the same session.',
+      task?.ID, [...new Set([o.Lead, job.AgentID])]);
+    return;
+  }
   for (const q of o.Questions.filter((q) => job.DeliveryIDs?.includes(q.ID)))
     q.Delivery = 'unconfirmed';
   if (triage?.State === 'review') {
     triage.State = 'open';
     return;
   }
-  const name = o.Agents.find((a) => a.ID === job.AgentID)?.Name || 'The agent';
-  const question =
-    name +
-    ' was interrupted before CaptainAI could verify the outcome of “' +
-    (task?.Title || job.Brief.slice(0, 160)) +
-    '”. What has already finished, and what should the orchestrator do next?';
+  const question = name + ' was interrupted while working on “' + subject +
+    '” because the app closed or restarted mid-turn. ' + (resumable
+      ? 'Resume it?'
+      : 'Tell the orchestrator what to do next, for example “start it again” or what already finished.');
   const q: OfficeQuestion = {
     ...parseRequest({
       kind: 'decision',
       checkpoint: job.Brief,
-      items: [{ id: 'recovery', question }],
+      items: [{ id: 'recovery', question, options: !resumable ? [] : [
+        { id: 'resume', label: 'Resume',
+          description: name + ' checks what is already done and continues in the same session.' },
+        { id: 'stop', label: 'Don’t resume',
+          description: 'The task stays waiting. Add a note below to tell the orchestrator what to do instead.' },
+      ] }],
     }),
+    ...(resumable && { Recover: { ...job } }),
     ID: randomUUID(),
     OfficeID: o.ID,
     AgentID: o.Lead,
@@ -1280,6 +1313,13 @@ export class Offices {
           return;
         }
         answer(o, q, c.Answers, 'operator');
+        const pick = q.Answer!.values[0];
+        if (q.Recover && pick.choices[0] === 'resume' && !pick.text.trim()) {
+          // A plain Resume needs no orchestrator turn: the host queues the same job again.
+          o.Queue = o.Queue.filter((job) => !job.DeliveryIDs?.includes(q.ID));
+          q.Delivery = 'delivered';
+          resumeInterrupted(o, q.Recover);
+        }
         break;
       }
       case 'cancelTask': {

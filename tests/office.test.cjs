@@ -2333,3 +2333,59 @@ test('a failing verify command keeps the orchestrator from marking a task Done u
   edit({ Action: 'task', Task: { ...o.Tasks[1], Status: 'Done' } });
   assert.equal(o.Tasks[1].Status, 'Done');
 });
+test('an interrupted turn resumes on one click, or automatically when the office allows it', async t => {
+  const base = require('../dist/guardrails').defaultGuardrails;
+  for (const mode of ['ask', 'resume', 'exhausted']) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-resume-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const briefs = [];
+    let reviews = 0;
+    const runner = async (a, cwd, prompt, worker) => {
+      if (worker) { briefs.push(prompt); return 'completed fixture'; }
+      reviews++;
+      return '{"Reply":"Reviewed."}';
+    };
+    let host = makeOffices(dir, dir, runner), o = host.list[0];
+    host.change({ Action: 'agent', OfficeID: o.ID, Revision: o.Revision, Agent: { Name: 'Worker', Engine: 'Codex' } });
+    if (mode !== 'ask')
+      host.change({ Action: 'guardrails', OfficeID: o.ID, Revision: o.Revision, Guardrails: { ...base, interrupted: 'resume' } });
+    host.stop();
+    const worker = o.Agents[1].ID;
+    o.Tasks.push({ ID: 'work', Title: 'Fix the form', Brief: 'Single execution', Status: 'In-Progress', Assignee: worker });
+    o.Running = { Kind: 'work', RunID: 'run', AgentID: worker, Brief: 'Fix the form\nSingle execution', TaskID: 'work', Depth: 1,
+      ...(mode === 'exhausted' && { Resumed: 2 }) };
+    o.Flight = { run: 'run', board: '', sent: true };
+    fs.writeFileSync(path.join(dir, 'offices.json'), JSON.stringify([o]));
+    host = makeOffices(dir, dir, runner);
+    o = host.list[0];
+    const idle = async () => { for (let n = 0; n < 200 && (o.Running || o.Queue.length); n++) await new Promise(r => setTimeout(r, 5)); };
+    await idle();
+    const open = () => o.Questions.filter(q => q.State === 'open');
+    if (mode === 'resume') {
+      // No question: the worker went straight back to the same assignment.
+      assert.equal(open().length, 0);
+      assert.equal(briefs.length, 1);
+      assert.match(briefs[0], /interrupted when the office host stopped[\s\S]*Fix the form/);
+      assert.ok(o.Inbox.some(m => m.From === 'Host' && /Worker was interrupted .*Resuming automatically/.test(m.Text)));
+      assert.equal(o.Inbox.filter(m => m.Text === 'completed fixture').length, 1);
+    } else {
+      // One short question with a Resume choice, and nothing has run yet.
+      assert.equal(briefs.length, 0);
+      const [q] = open();
+      assert.match(q.items[0].question, /^Worker was interrupted while working on “Fix the form” .* Resume it\?$/);
+      assert.deepEqual(q.items[0].options.map(v => v.id), ['resume', 'stop']);
+      assert.equal(o.Tasks[0].Status, 'Needs-Input');
+      const before = reviews;
+      host.change({ Action: 'answer', OfficeID: o.ID, Revision: o.Revision, ID: q.ID,
+        Answers: [{ id: 'recovery', choices: ['resume'], text: '' }] });
+      assert.equal(o.Tasks[0].Status, 'In-Progress');
+      assert.equal(o.Queue[0]?.Kind ?? o.Running?.Kind, 'work');
+      await idle();
+      assert.equal(briefs.length, 1);
+      assert.equal(q.Delivery, 'delivered');
+      // Only the review of the worker's report followed; the answer itself needed no orchestrator turn.
+      assert.equal(reviews, before + 1);
+    }
+    host.stop();
+  }
+});
