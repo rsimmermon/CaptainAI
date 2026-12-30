@@ -649,9 +649,15 @@ function agentStatus(a) {
   if (a.SessionState === 'sleeping' || (!a.SessionState && a.LastTurnEndedAt && Date.now() - a.LastTurnEndedAt >= 15 * 60_000)) return 'Sleeping';
   return 'Idle';
 }
+// A queued agent names the run it is behind, since an office runs one turn at a time.
+function statusLabel(a, status = agentStatus(a)) {
+  const ahead = status === 'Queued' && office.Running && office.Running.AgentID !== a.ID &&
+    office.Agents.find((v) => v.ID === office.Running.AgentID);
+  return ahead ? 'Waiting for ' + ahead.Name : status;
+}
 function badge(a) {
   const status = agentStatus(a);
-  return '<span class="session-status" data-state="' + status + '"><i></i>' + status + '</span>';
+  return '<span class="session-status" data-state="' + status + '"><i></i>' + esc(statusLabel(a, status)) + '</span>';
 }
 function contextPercent(value) {
   const text = String(value ?? '').trim();

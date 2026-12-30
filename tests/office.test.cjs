@@ -1034,6 +1034,13 @@ test('agent cards and navigation share status and measured context percentages',
   assert.equal(ctx.agentStatus(a), 'Sleeping');
   o.Queue.push({ AgentID: 'a' });
   assert.equal(ctx.agentStatus(a), 'Queued');
+  assert.equal(ctx.statusLabel(a), 'Queued');
+  o.Agents.push({ ID: 'other', Name: 'Jeremy <b>' });
+  o.Running = { AgentID: 'other', Kind: 'compact' };
+  assert.equal(ctx.statusLabel(a), 'Waiting for Jeremy <b>');
+  assert.match(ctx.badge(a), /data-state="Queued"><i><\/i>Waiting for Jeremy &lt;b&gt;</);
+  o.Running = null;
+  o.Agents.pop();
   o.Tasks.push({
     ID: 'ticket',
     Assignee: 'a',
