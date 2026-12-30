@@ -2,13 +2,13 @@ import { engineEnv } from './catalog';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { SessionTurn } from './sessions';
-import { fingerprint } from './sessions';
+import { fingerprint, toolUse, type ToolUse } from './sessions';
 import { runningAgents, idleMilliseconds } from './codex-server';
 
 interface Callbacks {
   compact?: boolean;
   usage: (s: string) => void;
-  activity: (s: string) => void;
+  activity: (s: string, tool?: ToolUse) => void;
 }
 const clients = new Map<string, ReturnType<typeof connect>>();
 export function releaseClaude(key: string) {
@@ -152,7 +152,7 @@ function connect(
           if (part.type === 'text') active.activity(part.text);
           if (part.type === 'tool_use') {
             toolsUsed.set(part.id, part.name + ' ' + JSON.stringify(part.input));
-            active.activity('Using ' + part.name + '.');
+            active.activity('Using ' + part.name + '.', toolUse(part.name, part.input));
           }
         }
     }

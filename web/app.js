@@ -1172,16 +1172,58 @@ function bindChatThumbnails() {
   });
   images.forEach(img => thumbnailObserver.observe(img.parentElement));
 }
-function messageRow(e, index) {
+// Conversation rows follow three voices. People and agents speak in messages, tool
+// calls are one quiet expandable line, and host status is a note. A byline names the
+// sender and recipient whenever either changes from the row above.
+const statusSenders = new Set(['Host', 'Automation', 'Office', 'Git receiver']);
+const statusRecipients = new Set(['Office', 'Everyone', 'Board']);
+const openTools = new Set();
+function toolOf(e) {
+  if (e.Tool) return e.Tool;
+  // History from before commands were recorded carries only the activity line.
+  if (e.From === 'You' || statusSenders.has(e.From) || e.QuestionID || e.RetryJob ||
+      e.Outputs?.length || e.Attachments?.length) return;
+  const used = /^Using ([A-Za-z_][\w.:-]{0,60})\.$/.exec(e.Text);
+  if (used) return { name: used[1], detail: '' };
+  const ran = /^Running ([\s\S]+)$/.exec(e.Text);
+  if (ran && office.Agents.some((a) => a.Name === e.From && a.Engine === 'Codex'))
+    return { name: 'Shell', detail: ran[1] };
+}
+function messageKind(e) {
+  if (toolOf(e)) return 'tool';
+  if (e.From === 'You') return 'outgoing';
+  if (!e.QuestionID && !e.RetryJob && (statusSenders.has(e.From) || statusRecipients.has(e.To))) return 'note';
+  return 'incoming';
+}
+function messageRow(e, index, prev) {
+  const kind = messageKind(e), before = prev && messageKind(prev);
+  const clock = new Date(e.Time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (kind === 'tool') {
+    const tool = toolOf(e), key = office.ID + '/' + index;
+    const line = tool.detail.split('\n', 1)[0];
+    const summary =
+      (prev?.From === e.From ? '' : '<span class="chat-tool-from">' + esc(e.From) + '</span>') +
+      '<span class="chat-tool-name">' + esc(tool.name) + '</span>' +
+      (line ? '<span class="chat-tool-detail">' + esc(line.length > 160 ? line.slice(0, 159) + '…' : line) + '</span>' : '');
+    return tool.detail
+      ? '<details class="session-message chat-tool" data-tool="' + index + '" title="' + esc(e.From + ' · ' + clock) + '"' +
+        (openTools.has(key) ? ' open' : '') + '><summary>' + summary + '</summary><pre class="chat-tool-input">' +
+        esc(tool.detail) + '</pre></details>'
+      : '<div class="session-message chat-tool is-plain" title="' + esc(e.From + ' · ' + clock) + '">' + summary + '</div>';
+  }
   const expanded = expandedTurns.has(office.ID + '/' + index);
   const question = e.QuestionID && office.Questions?.find((q) => q.ID === e.QuestionID);
+  // Status with no real recipient names only its sender.
+  const to = statusRecipients.has(e.To) ? '' : e.To;
+  const sameVoice = before === kind && prev.From === e.From && (statusRecipients.has(prev.To) ? '' : prev.To) === to;
+  const task = e.TaskID !== (prev?.TaskID ?? '') && office.Tasks.find((t) => t.ID === e.TaskID);
   return (
-    '<article class="session-message ' + (e.From === 'You' ? 'outgoing' : 'incoming') + '">' +
-    '<h3 class="turn-heading"><strong>' + esc(e.From) +
-    '</strong><span class="turn-route"><span aria-hidden="true">→</span> ' + esc(e.To) +
-    '</span><time datetime="' + esc(e.Time) + '">' +
-    esc(new Date(e.Time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })) +
-    '</time></h3><div class="turn-body" id="turn-body-' + index + '" data-expanded="' + expanded +
+    '<article class="session-message ' + kind + '" title="' + esc(clock) + '">' +
+    (sameVoice ? '' :
+      '<h3 class="turn-heading"><strong>' + esc(e.From) + '</strong>' +
+      (to ? '<span class="turn-route"><span aria-hidden="true">→</span> ' + esc(to) + '</span>' : '') +
+      '<time datetime="' + esc(e.Time) + '">' + esc(clock) + '</time></h3>') +
+    '<div class="turn-body" id="turn-body-' + index + '" data-expanded="' + expanded +
     '"><div class="chat-bubble is-markdown" data-body="' + index + '"></div></div>' +
     (e.Outputs || []).map(f => chatFileButton(f, 'output')).join('') +
     (e.Attachments || []).map(f => chatFileButton(f, 'download')).join('') +
@@ -1208,22 +1250,28 @@ function messageRow(e, index) {
         ) +
         '</button>'
       : '') +
-    (office.Tasks.some((t) => t.ID === e.TaskID)
-      ? '<button data-task="' +
-        esc(e.TaskID) +
-        '">' +
-        esc(office.Tasks.find((t) => t.ID === e.TaskID)?.Title || 'Task') +
-        '</button>'
-      : '') +
+    (task ? '<button data-task="' + esc(e.TaskID) + '">' + esc(task.Title || 'Task') + '</button>' : '') +
     '</div><button hidden type="button" class="turn-toggle" data-turn="' + index +
     '" aria-controls="turn-body-' + index + '" aria-expanded="' + expanded + '">' +
     (expanded ? 'Show Less' : 'Show More') + '</button></article>'
   );
 }
+// Rendering replaces the transcript, so an opened command is remembered here.
+document.addEventListener('toggle', (event) => {
+  const row = event.target;
+  if (row?.dataset?.tool === undefined || !office) return;
+  const key = office.ID + '/' + row.dataset.tool;
+  if (row.open) openTools.add(key);
+  else openTools.delete(key);
+}, true);
 function transcript(a, all = false) {
-  const rows = office.Inbox.map((e, i) =>
-    all || e.AgentIDs?.includes(a.ID) ? messageRow(e, i) : '',
-  ).join('');
+  let prev;
+  const rows = office.Inbox.map((e, i) => {
+    if (!all && !e.AgentIDs?.includes(a.ID)) return '';
+    const row = messageRow(e, i, prev);
+    prev = e;
+    return row;
+  }).join('');
   return (
     '<div class="session-scroll" data-scroll="' +
     esc(office.ID + '/' + (all ? 'inbox' : a.ID)) +
@@ -1240,7 +1288,7 @@ function transcript(a, all = false) {
 let turnObserver;
 function measureTurn(body) {
   const button = body.closest('.session-message').querySelector('.turn-toggle');
-  const previewHeight = parseFloat(getComputedStyle(body).lineHeight) * 3;
+  const previewHeight = parseFloat(getComputedStyle(body.parentElement).maxHeight) || Infinity;
   button.hidden = body.getBoundingClientRect().height <= previewHeight + 0.5;
 }
 let resizingHome = false;

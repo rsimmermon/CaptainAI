@@ -43,3 +43,15 @@ export function changedRows<T extends { ID: string }>(
     removed: Object.keys(previous ?? {}).filter((id) => !(id in current)),
   };
 }
+
+/** A tool call as a person would read it: the tool and its command, path or query. */
+export interface ToolUse { name: string; detail: string }
+export function toolUse(name: unknown, input: unknown): ToolUse {
+  const args = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const pick = ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'description', 'prompt']
+    .map((key) => args[key]).find((value) => typeof value === 'string' && value.trim());
+  const detail = typeof input === 'string' ? input
+    : typeof pick === 'string' ? pick
+    : Object.keys(args).length ? JSON.stringify(args, null, 2) : '';
+  return { name: String(name || 'Tool'), detail: detail.length > 4000 ? detail.slice(0, 4000) + '\n…' : detail };
+}

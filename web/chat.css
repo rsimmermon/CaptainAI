@@ -378,18 +378,64 @@
 .session-message {
   flex: none;
   min-width: 0;
-  width: fit-content;
-  max-width: calc(100% - clamp(18px, 6%, 72px));
-  padding: 8px 12px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  border-radius: 10px 10px 10px 3px;
-  align-self: flex-start;
+  max-width: 100%;
+  align-self: stretch;
 }
+/* The operator's own words sit to the right in a bubble; everything an agent
+   says uses the full width with no box around it. */
 .session-message.outgoing {
   align-self: flex-end;
+  max-width: calc(100% - clamp(18px, 10%, 96px));
+}
+.session-message.outgoing .turn-body {
+  padding: 8px 12px;
   border-radius: 10px 10px 3px 10px;
   background: var(--accent-soft);
+}
+/* Host status is context: smaller, quieter, marked off by a rule. */
+.session-message.note {
+  padding-left: 10px;
+  border-left: 2px solid var(--line);
+}
+.session-message.note .chat-bubble {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+/* A tool call is one quiet mono line. Its arrow opens the whole command. */
+.chat-tool {
+  font: 12px/1.5 var(--font-mono);
+  color: var(--ink-2);
+  margin-top: -4px;
+}
+.chat-tool summary {
+  cursor: pointer;
+  color: var(--muted);
+  list-style-position: inside;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-tool.is-plain {
+  padding-left: 14px;
+  color: var(--muted);
+}
+.chat-tool summary:hover { color: var(--ink-2); }
+.chat-tool-from { margin-right: 8px; font-family: var(--font-ui); font-weight: 600; color: var(--ink); }
+.chat-tool-name { font-weight: 600; color: var(--ink-2); }
+.chat-tool-detail { margin-left: 8px; color: var(--muted); }
+.chat-tool-input {
+  margin: 4px 0 2px 14px;
+  padding: 6px 10px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border-radius: 5px;
+  color: var(--ink-2);
+  font: 11px/1.45 var(--font-mono);
+  -webkit-user-select: text;
+  user-select: text;
 }
 .turn-heading {
   display: flex;
@@ -402,11 +448,14 @@
   color: var(--ink-2);
   overflow-wrap: anywhere;
 }
+.session-message:not(:first-child) > .turn-heading { margin-top: 6px; }
 .turn-heading strong { font-size: 12px; color: var(--ink); }
 .turn-heading time { margin-inline-start: 4px; }
 .outgoing .turn-heading { justify-content: flex-end; }
 .turn-body { font-size: var(--size-ui); line-height: 1.5; }
-.turn-body[data-expanded="false"] { max-height: 4.5em; overflow: clip; }
+/* Messages show enough to follow without opening; status stays to three lines. */
+.turn-body[data-expanded="false"] { max-height: 18em; overflow: clip; }
+.note .turn-body[data-expanded="false"] { max-height: 4.5em; }
 .turn-body > .chat-bubble { display: flow-root; }
 .turn-toggle {
   display: block;

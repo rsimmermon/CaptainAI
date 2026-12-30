@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import type { SessionTurn } from './sessions';
+import { toolUse, type SessionTurn, type ToolUse } from './sessions';
 import type { Agent } from './office';
 import type { Attachment } from './attachments';
 import { codexServerCommand, engineEnv } from './catalog';
@@ -168,7 +168,7 @@ class CodexServer {
     worker: boolean,
     session: SessionTurn,
     files: Attachment[],
-    activity: (s: string) => void,
+    activity: (s: string, tool?: ToolUse) => void,
     usage: (s: string) => void,
   ) {
     clearTimeout(this.timer);
@@ -246,7 +246,7 @@ class CodexServer {
             if (worker) activity(reply);
           }
           if (method === 'item/started' && worker && p.item.type === 'commandExecution')
-            activity('Running ' + p.item.command);
+            activity('Running ' + p.item.command, toolUse('Shell', String(p.item.command)));
           if (method === 'turn/completed' && p.turn.id === turn) {
             if (p.turn.status === 'completed' && reply.trim()) resolve(reply);
             else
@@ -300,7 +300,7 @@ export function codexTurn(
   session: SessionTurn,
   files: Attachment[],
   signal: AbortSignal,
-  activity: (s: string) => void,
+  activity: (s: string, tool?: ToolUse) => void,
   usage: (s: string) => void,
 ) {
   signal.throwIfAborted();

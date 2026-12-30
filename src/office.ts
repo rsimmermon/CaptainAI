@@ -20,7 +20,7 @@ import {
 import { reportedOutputs, type OutputFile } from './outputs';
 import { storeAttachments, type Attachment, type Upload } from './attachments';
 import { dirname, isAbsolute, join } from 'node:path';
-import { changedRows, fingerprint, type SessionTurn, type StoredSession } from './sessions';
+import { changedRows, fingerprint, type SessionTurn, type StoredSession, type ToolUse } from './sessions';
 import { claudeWarm, releaseClaude } from './claude-session';
 import { steeringServer, codexWarm, readCodexResult, releaseSession } from './codex-server';
 import { compactSession, runAgent, type Runner } from './runner';
@@ -84,6 +84,8 @@ export interface Task {
 interface Message {
   Outputs?: OutputFile[];
   RunID?: string;
+  // Set when the message records a tool call, so views can show its command.
+  Tool?: ToolUse;
   RetryJob?: Job;
   QuestionID?: string;
   Attachments?: Attachment[];
@@ -209,6 +211,8 @@ function questionEvent(o: Office, q: OfficeQuestion, from: string, to: string, t
   ]);
   o.Inbox.at(-1)!.QuestionID = q.ID;
 }
+// Commands are for people reading the conversation; prompts keep the short activity line.
+const withoutTool = ({ Tool, ...message }: Message) => message;
 const legacyHandoffNotice = 'Handoff limit reached. Send a message to continue.';
 
 function requestTaskInput(o: Office, task: Task, handoff: boolean, message = '', source?: Job) {
@@ -1671,7 +1675,7 @@ export class Offices {
       );
       const board = changedRows(o.Tasks, previous?.board);
       const questions = changedRows(o.Questions, previous?.questions);
-      const inbox = o.Inbox.slice(previous?.inbox ?? 0);
+      const inbox = o.Inbox.slice(previous?.inbox ?? 0).map(withoutTool);
       const cursor = {
         agents: agents.current,
         board: board.current,
@@ -1732,7 +1736,7 @@ export class Offices {
       if (triage)
         prompt =
           'Review this clarification once. If established office evidence answers every item, return JSON {Answers:[{id,choices:[option IDs],text:"written answer"}],Reference:"specific supporting evidence"}. Otherwise return {"Escalate":true}.\n' +
-          JSON.stringify({ question: triage, board: o.Tasks, inbox: o.Inbox });
+          JSON.stringify({ question: triage, board: o.Tasks, inbox: o.Inbox.map(withoutTool) });
       if (triage && j.RecoveryReview)
         prompt =
           'Reconcile an interrupted run using recorded evidence only. Do not execute, dispatch, or repeat the assignment. ' +
@@ -1743,7 +1747,7 @@ export class Offices {
             task,
             checkpoint: triage.checkpoint,
             run: triage.RunID,
-            history: o.Inbox.filter((message) => message.RunID === triage.RunID),
+            history: o.Inbox.filter((message) => message.RunID === triage.RunID).map(withoutTool),
           });
       if (!triage && deliveries.length)
         prompt +=
@@ -1801,10 +1805,11 @@ export class Offices {
             if (sessions[lane]) sessions[lane].usage = usage;
           },
           this.controller.signal,
-          (message) => {
+          (message, tool) => {
             if (this.stopped || j.Kind === 'review' || objectReply(message)?.Question) return;
             event(o, a.Name, to, message, j.TaskID);
             o.Inbox.at(-1)!.RunID = j.RunID;
+            if (tool) o.Inbox.at(-1)!.Tool = tool;
             this.save(o);
           },
           j.Attachments,

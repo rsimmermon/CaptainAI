@@ -8,7 +8,7 @@ import { launcher, localExecutable, codexServerCommand, engineEnv } from './cata
 import { codexContext } from './context';
 
 import { claudeTurn, claudeLaunchArgs } from './claude-session';
-import type { SessionTurn } from './sessions';
+import { toolUse, type SessionTurn, type ToolUse } from './sessions';
 import { compactCodex, codexTurn, runningAgents } from './codex-server';
 export { runningAgents } from './codex-server';
 
@@ -19,7 +19,7 @@ export type Runner = (
   worker: boolean,
   usage: (value: string) => void,
   signal: AbortSignal,
-  activity: (message: string) => void,
+  activity: (message: string, tool?: ToolUse) => void,
   files?: Attachment[],
   session?: SessionTurn,
 ) => Promise<string>;
@@ -216,7 +216,7 @@ export const runAgent: Runner = (
         if (worker && ev.type === 'assistant' && Array.isArray(msg?.content)) {
           for (const part of msg.content) {
             if (part.type === 'text' && part.text) activity(String(part.text));
-            if (part.type === 'tool_use') activity('Using ' + String(part.name) + '.');
+            if (part.type === 'tool_use') activity('Using ' + String(part.name) + '.', toolUse(part.name, part.input));
           }
         }
         if (ev.type === 'assistant' && msg?.usage) {
@@ -248,7 +248,7 @@ export const runAgent: Runner = (
           if (worker && reply) activity(reply);
         }
         if (worker && ev.type === 'item.started' && ev.item?.type === 'command_execution')
-          activity('Running ' + String(ev.item.command));
+          activity('Running ' + String(ev.item.command), toolUse('Shell', String(ev.item.command)));
         if (ev.type === 'error' || ev.type === 'turn.failed')
           failure = String(ev.error?.message || ev.message || 'Codex reported an error.');
         const info = ev.info || ev.payload?.info;

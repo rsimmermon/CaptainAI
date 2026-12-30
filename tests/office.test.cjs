@@ -2389,3 +2389,39 @@ test('an interrupted turn resumes on one click, or automatically when the office
     host.stop();
   }
 });
+test('a tool call keeps its command for the conversation and out of orchestrator prompts', async t => {
+  const { toolUse } = require('../dist/sessions');
+  assert.deepEqual(toolUse('Bash', { command: 'npm test', description: 'Run tests' }), { name: 'Bash', detail: 'npm test' });
+  assert.deepEqual(toolUse('Read', { file_path: 'src/a.ts' }), { name: 'Read', detail: 'src/a.ts' });
+  assert.deepEqual(toolUse('TodoWrite', {}), { name: 'TodoWrite', detail: '' });
+  assert.equal(toolUse('Custom', { rows: [1] }).detail, '{\n  "rows": [\n    1\n  ]\n}');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-tool-'));
+  const prompts = [];
+  let workerID;
+  const host = makeOffices(dir, dir, async (agent, cwd, prompt, worker, usage, signal, activity) => {
+    if (worker) {
+      activity('Using Bash.', toolUse('Bash', { command: 'git status --short' }));
+      return 'Checked.';
+    }
+    prompts.push(prompt);
+    return prompts.length === 1
+      ? JSON.stringify({ Reply: 'Assigning.', Task: { Title: 'Check', Brief: 'Check the tree', Assignee: workerID }, Dispatch: true })
+      : '{"Reply":"Reviewed."}';
+  });
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const o = host.list[0];
+  host.change({ Action: 'agent', OfficeID: o.ID, Revision: o.Revision, Agent: { Name: 'Worker', Engine: 'Codex' } });
+  workerID = o.Agents[1].ID;
+  host.change({ Action: 'message', OfficeID: o.ID, Text: 'Check the tree' });
+  for (let n = 0; n < 200 && (o.Running || o.Queue.length); n++) await new Promise(r => setTimeout(r, 5));
+  const row = o.Inbox.find(m => m.Tool);
+  assert.deepEqual([row.From, row.Text, row.Tool], ['Worker', 'Using Bash.', { name: 'Bash', detail: 'git status --short' }]);
+  assert.ok(prompts.length >= 2);
+  assert.ok(prompts.every(p => !p.includes('git status --short')));
+  assert.ok(prompts.at(-1).includes('Using Bash.'));
+  // The command is stored with the history and returns after a restart.
+  host.stop();
+  const again = makeOffices(dir, dir, async () => '{"Reply":"Ready"}');
+  t.after(() => again.stop());
+  assert.deepEqual(again.list[0].Inbox.find(m => m.Tool).Tool, row.Tool);
+});
