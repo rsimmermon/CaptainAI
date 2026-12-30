@@ -17,6 +17,8 @@ When no office is selected, CaptainAI shows an office chooser. New office setup 
 
 On Apple Silicon, open `release/CaptainAI-<version>-mac-arm64.dmg` and drag CaptainAI to Applications. The unpacked bundle is also available at `release/darwin-arm64/CaptainAI.app`. Build from a clean release revision before installing.
 
+The macOS DMG uses the CaptainAI hat as its mounted volume icon and a Finder background with a large drag-to-Applications cue. The background is a still image. To edit it, run `swift scripts/dmg-background.swift` on macOS; if you change icon positions in `scripts/dmg-layout.applescript`, run `CAPTAIN_DMG_REFRESH_LAYOUT=1 npm run package` from an interactive macOS session to refresh the saved layout. Normal builds use the saved layout and do not require Finder scripting.
+
 On Windows, run `npm run installer:win` to build the per-user Squirrel installer in `release/installer/<architecture>/`. Distribute the versioned `Setup.exe`. After setup finishes, open CaptainAI from Start. Uninstall it from Windows Installed apps. Office data lives separately in the user profile.
 
 
