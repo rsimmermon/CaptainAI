@@ -37,8 +37,112 @@ test('Version Control checks the selected office folder before invoking GitHub C
   const endpoint = origin + '/api/pull-requests?office=' + office.ID;
   assert.equal((await fetch(endpoint)).status, 401);
   assert.equal((await fetch(endpoint + '&state=invalid', {headers})).status, 400);
+  assert.equal((await fetch(endpoint + '&page=0', {headers})).status, 400);
+  assert.equal((await fetch(endpoint + '&perPage=10', {headers})).status, 400);
+  assert.equal((await fetch(origin + '/pager.js', {headers})).status, 200);
   const result = await fetch(endpoint + '&root=' + encodeURIComponent(process.cwd()), {headers});
   assert.deepEqual(await result.json(), {isRepository: false});
+});
+
+test('pull requests page through GitHub results with branches, labels, and exact totals', async (t) => {
+  const { execFileSync } = require('node:child_process');
+  const catalog = require('../dist/catalog');
+  const original = catalog.localExecutable;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-pr-pages-'));
+  const gh = path.join(dir, 'gh-mock');
+  const log = path.join(dir, 'calls.jsonl');
+  execFileSync('git', ['init', dir]);
+  fs.writeFileSync(gh, '#!' + process.execPath + '\n' + `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo') console.log(JSON.stringify({nameWithOwner:'captain/demo',url:'https://github.com/captain/demo'}));
+else if (args.includes('user')) console.log('rob');
+else {
+  const first = Number(args.find(a => a.startsWith('first='))?.slice(6));
+  const offset = Number(args.find(a => a.startsWith('after='))?.slice(6) || 0);
+  const count = Math.min(first, 125 - offset);
+  const nodes = Array.from({length:count}, (_, i) => ({number:offset+i+1,title:'PR '+(offset+i+1),
+    state:'OPEN',isDraft:false,author:{login:'rob'},createdAt:'2026-01-01T00:00:00Z',
+    url:'https://github.com/captain/demo/pull/'+(offset+i+1),headRefName:'feature',baseRefName:'main',
+    labels:{nodes:[{name:'needs-human',color:'abcdef'}]}}));
+  const pageInfo = {hasNextPage:offset+count<125,endCursor:String(offset+count)};
+  const mine = args.some(a => a.startsWith('search='));
+  console.log(JSON.stringify({data:mine?{search:{issueCount:125,nodes,pageInfo}}:
+    {repository:{pullRequests:{totalCount:125,nodes,pageInfo}}}}));
+}
+`, {mode:0o755});
+  catalog.localExecutable = (name, ...args) => name === 'gh' ? gh : original(name, ...args);
+  t.after(() => { catalog.localExecutable = original; fs.rmSync(dir, {recursive:true,force:true}); });
+  const { pullRequests } = require('../dist/pull-requests');
+  const second = await pullRequests(dir, 'open', false, 2, 50);
+  assert.equal(second.total, 125);
+  assert.equal(second.rows.length, 50);
+  assert.equal(second.rows[0].number, 51);
+  assert.equal(second.rows[0].headRefName, 'feature');
+  assert.equal(second.rows[0].baseRefName, 'main');
+  assert.equal(second.rows[0].labels.nodes[0].name, 'needs-human');
+  const large = await pullRequests(dir, 'merged', true, 1, 300);
+  assert.equal(large.rows.length, 125);
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.ok(calls.some(args => args.some(a => a.includes('states: [OPEN]'))));
+  assert.ok(calls.some(args => args.some(a => a.includes('author:rob is:merged'))));
+});
+
+test('shared pager controls PR pages and page size, and PR details escape labels and branches', async () => {
+  const vm = require('node:vm');
+  const ctx = {
+    URLSearchParams,
+    location: {hash:''},
+    localStorage: {getItem:()=>null},
+    document: {querySelector:()=>({}),addEventListener(){}},
+    fetch:()=>new Promise(()=>{}),
+    setInterval(){},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/pager.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  const results = {}, pager = {hidden:true}, context = {}, refresh = {};
+  const filters = {hidden:false,querySelector:s=>s === 'select' ? state : mine};
+  const state = {value:'open'}, mine = {checked:false};
+  const parts = new Map([['.pr-context',context],['.pr-results',results],['.pr-pager',pager],
+    ['.pr-filters',filters],['.pr-refresh',refresh]]);
+  const panel = {isConnected:true,querySelector:s=>parts.get(s),dataset:{}};
+  const urls = [];
+  const row = i => ({number:i,title:'PR '+i,state:'OPEN',isDraft:false,
+    author:{login:'rob'},createdAt:'2026-01-01T00:00:00Z',url:'https://example.test/pr/'+i,
+    headRefName:'<feature>',baseRefName:'main',labels:{nodes:[{name:'needs-human <review>'}]}});
+  ctx.loadPrs = async (_,url) => {
+    urls.push(url);
+    const query = new URLSearchParams(url.split('?')[1]);
+    const page = Number(query.get('page')), size = Number(query.get('perPage'));
+    const start = (page - 1) * size + 1;
+    return {isRepository:true,repository:'captain/demo',login:'rob',total:78,
+      rows:Array.from({length:Math.max(0,Math.min(size,79-start))},(_,i)=>row(start+i))};
+  };
+  vm.runInNewContext('api=loadPrs', ctx);
+  ctx.mountPullRequests(panel, {ID:'office',Root:'/repo'});
+  await new Promise(setImmediate);
+  assert.match(results.innerHTML, /Source: &lt;feature&gt; → Target: main/);
+  assert.match(results.innerHTML, /needs-human &lt;review&gt;/);
+  assert.match(pager.innerHTML, /Showing 1 to 25 of 78 records/);
+  assert.match(pager.innerHTML, /value="25" selected/);
+  for (const size of [50, 100, 300]) assert.match(pager.innerHTML, new RegExp('value="' + size + '"'));
+  pager.onclick({target:{closest:()=>({disabled:false,dataset:{pagerPage:'2'}})}});
+  await new Promise(setImmediate);
+  assert.match(urls.at(-1), /page=2&perPage=25/);
+  assert.match(pager.innerHTML, /Showing 26 to 50 of 78 records/);
+  pager.onchange({target:{matches:()=>true,value:'50'}});
+  await new Promise(setImmediate);
+  assert.match(urls.at(-1), /page=1&perPage=50/);
+  assert.match(pager.innerHTML, /Showing 1 to 50 of 78 records/);
+  state.value = 'merged';
+  filters.onchange();
+  await new Promise(setImmediate);
+  assert.match(urls.at(-1), /state=merged/);
+  assert.match(urls.at(-1), /page=1&perPage=50/);
+  vm.runInNewContext('CaptainPager.mount(emptyPager, {total:0,page:1,perPage:25,onPage(){},onPerPage(){}})',
+    Object.assign(ctx, {emptyPager:{}}));
+  assert.match(ctx.emptyPager.innerHTML, /Showing 0 to 0 of 0 records/);
 });
 
 test('a Git receive hook waits for a phone decision and updates only the approved ref', async (t) => {

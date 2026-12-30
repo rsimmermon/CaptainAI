@@ -21,6 +21,7 @@ const files: Record<string, string> = {
   'style.css': 'text/css',
   'question-card.js': 'text/javascript',
   'automations.js': 'text/javascript',
+  'pager.js': 'text/javascript',
   'app.js': 'text/javascript',
   'markdown.js': 'text/javascript',
   'katex.min.js': 'text/javascript',
@@ -171,7 +172,10 @@ export async function startHost(options: HostOptions, runner?: Runner) {
           const params = new URLSearchParams(req.url?.split('?')[1]);
           const office = offices.list.find(o => o.ID === params.get('office'));
           if (!office) throw Error('Unknown office.');
-          res.end(JSON.stringify(await pullRequests(office.Root, params.get('state') || 'open', params.get('mine') === '1')));
+          const page = params.has('page') ? Number(params.get('page')) : 1;
+          const perPage = params.has('perPage') ? Number(params.get('perPage')) : 25;
+          res.end(JSON.stringify(await pullRequests(office.Root, params.get('state') || 'open',
+            params.get('mine') === '1', page, perPage)));
           return;
         }
         if (path.startsWith('/api/output/') && req.method === 'GET') {

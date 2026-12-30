@@ -4,8 +4,11 @@ import { engineEnv, localExecutable } from './catalog';
 
 const execute = promisify(execFile);
 
-export async function pullRequests(root: string, state: string, mine: boolean) {
+export async function pullRequests(root: string, state: string, mine: boolean, page = 1, perPage = 25) {
   if (!['open', 'closed', 'merged', 'all'].includes(state)) throw Error('Unknown pull request state.');
+  if (!Number.isSafeInteger(page) || page < 1 || ![25, 50, 100, 300].includes(perPage) ||
+      page > Math.floor(Number.MAX_SAFE_INTEGER / perPage))
+    throw Error('Choose a valid pull request page and page size.');
   const git = localExecutable('git');
   if (!git) throw Error('Install Git on the office host to detect the repository.');
   const env: NodeJS.ProcessEnv = engineEnv(git);
@@ -37,9 +40,47 @@ export async function pullRequests(root: string, state: string, mine: boolean) {
   }
   const repo = JSON.parse(await run(['repo', 'view', '--json', 'nameWithOwner,url']));
   const hostname = new URL(repo.url).hostname;
-  const args = ['pr', 'list', '--repo', hostname + '/' + repo.nameWithOwner, '--state', state,
-    '--limit', '50', '--json', 'number,title,state,isDraft,author,createdAt,url'];
-  if (mine) args.push('--author', '@me');
-  const [login, rows] = await Promise.all([run(['api', '--hostname', hostname, 'user', '--jq', '.login']), run(args)]);
-  return { isRepository: true, repository: repo.nameWithOwner, login, rows: JSON.parse(rows) };
+  const login = await run(['api', '--hostname', hostname, 'user', '--jq', '.login']);
+  const [owner, name] = repo.nameWithOwner.split('/');
+  const fields = 'number title state isDraft author { login } createdAt url headRefName baseRefName labels(first: 100) { nodes { name } }';
+  const states = state === 'all' ? '' : `states: [${state.toUpperCase()}], `;
+  const query = mine
+    ? `query($search: String!, $first: Int!, $after: String) {
+        search(query: $search, type: ISSUE, first: $first, after: $after) {
+          issueCount pageInfo { hasNextPage endCursor } nodes { ... on PullRequest { ${fields} } }
+        }
+      }`
+    : `query($owner: String!, $name: String!, $first: Int!, $after: String) {
+        repository(owner: $owner, name: $name) {
+          pullRequests(${states}first: $first, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
+            totalCount pageInfo { hasNextPage endCursor } nodes { ${fields} }
+          }
+        }
+      }`;
+  const searchState = state === 'all' ? '' : state === 'closed' ? ' is:closed -is:merged' : ` is:${state}`;
+  const search = `repo:${repo.nameWithOwner} is:pr author:${login}${searchState} sort:created-desc`;
+  const rows: unknown[] = [];
+  let skip = (page - 1) * perPage;
+  let after: string | null = null;
+  let total = 0;
+  do {
+    // GraphQL connections allow at most 100 nodes per request. Walk cursors to the requested page.
+    const first = Math.min(100, skip || perPage - rows.length);
+    const args = ['api', 'graphql', '--hostname', hostname, '-f', `query=${query}`, '-F', `first=${first}`];
+    if (mine) args.push('-f', `search=${search}`);
+    else args.push('-f', `owner=${owner}`, '-f', `name=${name}`);
+    if (after) args.push('-f', `after=${after}`);
+    const result = JSON.parse(await run(args));
+    if (result.errors?.length) throw Error('GitHub could not load pull requests: ' + result.errors[0].message);
+    const connection = mine ? result.data?.search : result.data?.repository?.pullRequests;
+    if (!connection) throw Error('GitHub did not return pull requests for this repository.');
+    total = mine ? connection.issueCount : connection.totalCount;
+    if (mine && total > 1000 && page * perPage > 1000)
+      throw Error('GitHub search can only page through the first 1,000 matching pull requests.');
+    if (skip) skip -= connection.nodes.length;
+    else rows.push(...connection.nodes);
+    if (!connection.pageInfo.hasNextPage || (!skip && rows.length >= perPage)) break;
+    after = connection.pageInfo.endCursor;
+  } while (true);
+  return { isRepository: true, repository: repo.nameWithOwner, login, rows, total, page, perPage };
 }

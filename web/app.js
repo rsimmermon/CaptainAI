@@ -1389,44 +1389,65 @@ function bindHomeDivider() {
   });
   homeObserver.observe(group);
 }
+function pullRequestRow(pr) {
+  const status = pr.state === 'MERGED' ? 'Merged' : pr.state === 'CLOSED' ? 'Closed' : pr.isDraft ? 'Draft' : 'Open';
+  const author = pr.author?.login ? '@' + pr.author.login : 'Unknown author';
+  const name = /^https:\/\//i.test(pr.url)
+    ? '<a href="' + esc(pr.url) + '" target="_blank" rel="noopener noreferrer">' + esc(pr.title) + '</a>'
+    : esc(pr.title);
+  const labels = (pr.labels?.nodes || []).filter(Boolean).map(label =>
+    '<span class="pr-label">' + esc(label.name) + '</span>').join('');
+  return '<li><div>' + name + '<small>#' + esc(pr.number) + ' · ' + esc(author) + ' · opened ' +
+    esc(new Date(pr.createdAt).toLocaleDateString()) + '</small><small class="pr-branches">Source: ' +
+    esc(pr.headRefName) + ' → Target: ' + esc(pr.baseRefName) + '</small>' +
+    (labels ? '<div class="pr-labels" aria-label="Labels">' + labels + '</div>' : '') +
+    '</div><span class="pr-status ' + status.toLowerCase() + '">' + status + '</span></li>';
+}
 function mountPullRequests(panel, target) {
   panel.dataset.office = target.ID;
   panel.dataset.root = target.Root;
   const context = panel.querySelector('.pr-context');
   const results = panel.querySelector('.pr-results');
-  const state = panel.querySelector('select');
-  const mine = panel.querySelector('input');
-  const refresh = panel.querySelector('button');
+  const pager = panel.querySelector('.pr-pager');
+  const filters = panel.querySelector('.pr-filters');
+  const state = filters.querySelector('select');
+  const mine = filters.querySelector('input');
+  const refresh = panel.querySelector('.pr-refresh');
+  let page = 1;
+  let perPage = 25;
   let generation = 0;
   async function load() {
     const request = ++generation;
     refresh.disabled = true;
     results.textContent = 'Loading pull requests…';
+    pager.hidden = true;
     try {
-      const query = new URLSearchParams({office: target.ID, state: state.value, mine: mine.checked ? '1' : '0'});
+      const query = new URLSearchParams({office: target.ID, state: state.value, mine: mine.checked ? '1' : '0',
+        page: String(page), perPage: String(perPage)});
       const data = await api(null, '/api/pull-requests?' + query);
       if (request !== generation || !panel.isConnected) return;
-      panel.querySelector('.pr-filters').hidden = !data.isRepository;
+      filters.hidden = !data.isRepository;
       if (!data.isRepository) {
         context.textContent = target.Root;
         results.textContent = 'This office folder isn’t a Git repository.';
         return;
       }
       context.textContent = data.repository + ' · Signed in as @' + data.login;
-      if (!data.rows.length) {
-        results.textContent = 'No pull requests match these filters.';
+      const lastPage = Math.max(1, Math.ceil(data.total / perPage));
+      if (page > lastPage) {
+        page = lastPage;
+        void load();
         return;
       }
-      results.innerHTML = '<ul>' + data.rows.map(pr => {
-        const status = pr.state === 'MERGED' ? 'Merged' : pr.state === 'CLOSED' ? 'Closed' : pr.isDraft ? 'Draft' : 'Open';
-        const author = pr.author?.login ? '@' + pr.author.login : 'Unknown author';
-        const name = /^https:\/\//i.test(pr.url)
-          ? '<a href="' + esc(pr.url) + '" target="_blank" rel="noopener noreferrer">' + esc(pr.title) + '</a>'
-          : esc(pr.title);
-        return '<li><div>' + name + '<small>#' + esc(pr.number) + ' · ' + esc(author) + ' · opened ' +
-          esc(new Date(pr.createdAt).toLocaleDateString()) + '</small></div><span class="pr-status ' +
-          status.toLowerCase() + '">' + status + '</span></li>';
-      }).join('') + '</ul>' + (data.rows.length === 50 ? '<small>Showing the first 50 matches.</small>' : '');
+      if (!data.rows.length) {
+        results.textContent = 'No pull requests match these filters.';
+      } else {
+        results.innerHTML = '<ul>' + data.rows.map(pullRequestRow).join('') + '</ul>';
+      }
+      CaptainPager.mount(pager, { total: data.total, page, perPage,
+        onPage: next => { page = next; void load(); },
+        onPerPage: size => { perPage = size; page = 1; void load(); } });
+      pager.hidden = false;
     } catch (error) {
       if (request !== generation || !panel.isConnected) return;
       context.textContent = target.Root;
@@ -1435,7 +1456,7 @@ function mountPullRequests(panel, target) {
       if (request === generation) refresh.disabled = false;
     }
   }
-  panel.onchange = load;
+  filters.onchange = () => { page = 1; void load(); };
   refresh.onclick = load;
   void load();
 }
@@ -1537,10 +1558,11 @@ function render() {
       '</div>';
   } else if (page === 'Version Control') {
     html = '<section id="pull-requests"><div class="title"><div><h1>Pull requests</h1><div class="sub pr-context">' +
-      esc(office.Root) + '</div></div><button class="outline">Refresh</button></div>' +
+      esc(office.Root) + '</div></div><button class="outline pr-refresh">Refresh</button></div>' +
       '<div class="pr-filters"><label>State <select><option value="open">Open</option><option value="closed">Closed</option>' +
       '<option value="merged">Merged</option><option value="all">All states</option></select></label>' +
-      '<label><input type="checkbox"> Authored by me</label></div><div class="pr-results" aria-live="polite"></div></section>';
+      '<label><input type="checkbox"> Authored by me</label></div><div class="pr-results" aria-live="polite"></div>' +
+      '<div class="pager pr-pager" hidden></div></section>';
   } else if (page === 'Automations') {
     html = automationPage();
   } else if (page === 'Conversations') {
