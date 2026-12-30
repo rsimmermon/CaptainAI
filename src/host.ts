@@ -1,7 +1,7 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createTLS } from 'node:https';
-import { createReadStream, readFileSync, statSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
+import { createReadStream, readFileSync, statSync, mkdirSync, writeFileSync, unlinkSync, renameSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { resolve, join } from 'node:path';
@@ -28,6 +28,7 @@ const files: Record<string, string> = {
   'manifest.webmanifest': 'application/manifest+json',
 };
 const secret = () => randomBytes(32).toString('hex');
+const digest = (token: string) => createHash('sha256').update(token).digest('hex');
 async function body(req: IncomingMessage, limit = 1_048_576) {
   const parts: Buffer[] = [];
   let size = 0;
@@ -54,6 +55,12 @@ export async function startHost(options: HostOptions, runner?: Runner) {
   const admin = secret(),
     devices = new Set<string>(),
     keys = new Map<string, number>();
+  // Paired devices outlive the host process. Only token hashes reach the disk.
+  const deviceFile = join(options.dir, 'devices.json');
+  function saveDevices() {
+    writeFileSync(deviceFile + '.tmp', JSON.stringify([...devices]), { mode: 0o600 });
+    renameSync(deviceFile + '.tmp', deviceFile);
+  }
   let offices: Offices;
   let catalog: ReturnType<typeof discoverEngines> | undefined;
   let refreshed = 0;
@@ -116,7 +123,8 @@ export async function startHost(options: HostOptions, runner?: Runner) {
             return;
           }
           const token = secret();
-          devices.add(token);
+          devices.add(digest(token));
+          saveDevices();
           res.end(JSON.stringify({ token }));
           return;
         }
@@ -129,7 +137,7 @@ export async function startHost(options: HostOptions, runner?: Runner) {
           if (!res.destroyed) res.end(JSON.stringify({ allow }));
           return;
         }
-        if (token !== admin && !devices.has(token)) {
+        if (token !== admin && !devices.has(digest(token))) {
           res.writeHead(401).end('Open the pairing link from your desktop.');
           return;
         }
@@ -194,7 +202,13 @@ export async function startHost(options: HostOptions, runner?: Runner) {
           for (const [code, expiry] of keys) if (expiry < Date.now()) keys.delete(code);
           const code = secret();
           keys.set(code, Date.now() + 300_000);
-          res.end(JSON.stringify({ code, origin: process.env.CAPTAIN_PUBLIC_URL || '' }));
+          res.end(JSON.stringify({ code, origin: process.env.CAPTAIN_PUBLIC_URL || '', devices: devices.size }));
+          return;
+        }
+        if (path === '/api/unpair' && req.method === 'POST' && token === admin) {
+          devices.clear();
+          saveDevices();
+          res.end(JSON.stringify({ devices: 0 }));
           return;
         }
         if (path === '/api/automation-preview' && req.method === 'POST') {
@@ -221,7 +235,8 @@ export async function startHost(options: HostOptions, runner?: Runner) {
           res.writeHead(404).end();
           return;
         }
-        res.end(JSON.stringify(offices.view()));
+        const since = new URLSearchParams(req.url?.split('?')[1]).get('since');
+        res.end(JSON.stringify(since === null ? offices.view() : offices.delta(since)));
         return;
       }
       const name = path === '/' ? 'index.html' : path.slice(1);
@@ -264,6 +279,11 @@ export async function startHost(options: HostOptions, runner?: Runner) {
     }
   }
   lockState();
+  if (existsSync(deviceFile)) {
+    const saved: unknown = JSON.parse(readFileSync(deviceFile, 'utf8'));
+    if (!Array.isArray(saved)) throw Error('Invalid paired device list: ' + deviceFile);
+    for (const hash of saved) if (typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)) devices.add(hash);
+  }
   const unlock = () => {
     try {
       if (readFileSync(lock, 'utf8') === String(process.pid)) unlinkSync(lock);

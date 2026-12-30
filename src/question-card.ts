@@ -34,10 +34,16 @@ namespace OfficeQuestionCards {
       drafts.get(q.ID) ?? q.items.map((i) => ({ id: i.id, choices: [] as string[], text: '' }));
     drafts.set(q.ID, values);
     const submit = document.createElement('button');
-    const ready = () =>
-      (submit.disabled = !values.every(
-        (v) => v.choices.length || (q.kind !== 'plan' && q.kind !== 'permission' && v.text.trim()),
-      ));
+    const written = q.kind !== 'plan' && q.kind !== 'permission';
+    const ready = () => {
+      submit.disabled = !values.every((v) => v.choices.length || (written && v.text.trim()));
+      // Say what is missing, since a disabled button cannot explain itself.
+      submit.title = !submit.disabled ? '' :
+        !written ? 'Choose an option' + (q.items.length > 1 ? ' for every item' : '') + ' to send' :
+        q.items.some((i) => i.options.length)
+          ? 'Choose an option or write a response' + (q.items.length > 1 ? ' for every item' : '') + ' to send'
+          : 'Write an answer to send';
+    };
     q.items.forEach((item, i) => {
       const group = add(form, 'fieldset');
       const legend = add(group, 'legend');

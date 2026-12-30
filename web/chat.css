@@ -1238,6 +1238,24 @@ body.home-open {
 .question-card [role='alert']:empty {
   display: none;
 }
+/* .primary takes its fill from --ink, which a dark session redefines as a light
+   text colour. Give the answer button its own colours so it reads in every theme. */
+.question-card .primary {
+  background: #193e35;
+  color: #fff;
+}
+.session .question-card .primary {
+  background: var(--accent);
+  color: var(--bg);
+}
+.question-card .primary:disabled,
+.session .question-card .primary:disabled {
+  background: #84978d33;
+  color: inherit;
+  box-shadow: inset 0 0 0 1px #84978d80;
+  opacity: 0.75;
+  cursor: not-allowed;
+}
 
 .home-chat .question-list {
   flex: none;

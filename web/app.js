@@ -63,8 +63,51 @@ function toast(msg) {
   clearTimeout(timer);
   timer = setTimeout(() => ($('#toast').textContent = ''), 3800);
 }
+// The host sends whole conversations once, then only messages saved since stateCursor.
+let stateCursor = '';
+const inboxes = new Map();
+const rowCache = new Map();
+function mergeState(data) {
+  if (Array.isArray(data)) return data;
+  const [epoch, seq] = data.Cursor.split(':'), [heldEpoch, heldSeq] = stateCursor.split(':');
+  // An answer older than one already merged must not undo newer messages.
+  const stale = epoch === heldEpoch && Number(seq) < Number(heldSeq);
+  let complete = true;
+  for (const o of data.Offices) {
+    if (o.Inbox) inboxes.set(o.ID, o.Inbox);
+    else {
+      const known = inboxes.get(o.ID) || [];
+      if (!stale) {
+        known.length = o.InboxLength;
+        for (const [index, message] of o.InboxChanges) known[index] = message;
+      }
+      inboxes.set(o.ID, known);
+      for (let i = 0; i < known.length; i++) if (!known[i]) complete = false;
+    }
+    o.Inbox = inboxes.get(o.ID).filter(Boolean);
+    // Questions and tasks arrive as their current order plus the rows that changed.
+    for (const [list, order, changes] of [['Questions', 'QuestionOrder', 'QuestionChanges'], ['Tasks', 'TaskOrder', 'TaskChanges']]) {
+      const key = o.ID + '/' + list;
+      if (o[list]) { rowCache.set(key, new Map(o[list].map((row) => [row.ID, row]))); continue; }
+      const known = rowCache.get(key) || new Map();
+      if (!stale) {
+        for (const row of o[changes]) known.set(row.ID, row);
+        for (const id of known.keys()) if (!o[order].includes(id)) known.delete(id);
+        if (o[order].some((id) => !known.has(id))) complete = false;
+      }
+      rowCache.set(key, known);
+      o[list] = o[order].map((id) => known.get(id)).filter(Boolean);
+    }
+  }
+  for (const id of inboxes.keys()) if (!data.Offices.some((o) => o.ID === id)) inboxes.delete(id);
+  for (const key of rowCache.keys()) if (!data.Offices.some((o) => key.startsWith(o.ID + '/'))) rowCache.delete(key);
+  // A gap means this copy and the host disagree; ask for everything next time.
+  if (!complete) stateCursor = '';
+  else if (!stale) stateCursor = data.Cursor;
+  return data.Offices;
+}
 async function api(change, route) {
-  const response = await fetch(route || (change ? '/api/change' : '/api/state'), {
+  const response = await fetch(route || (change ? '/api/change' : '/api/state') + '?since=' + encodeURIComponent(stateCursor), {
     method: change ? 'POST' : 'GET',
     headers: {
       Authorization: 'Bearer ' + (localStorage.getItem('captain-token') || ''),
@@ -73,7 +116,7 @@ async function api(change, route) {
     body: change ? JSON.stringify(change) : undefined,
   });
   if (!response.ok) throw Error(await response.text());
-  return response.json();
+  return route ? response.json() : mergeState(await response.json());
 }
 function update(list) {
   offices = list;
@@ -371,6 +414,7 @@ function showOfficeProperties(target) {
     '<p class="sub">The project folder stays fixed for this office. Open a new office to use another folder.</p>' +
     '<div class="office-card-actions"><button type="button" class="outline" id="office-lead-settings">Edit orchestrator</button>' +
     '<button type="button" class="outline" id="office-guardrails">Permissions &amp; guardrails</button>' +
+    '<button type="button" class="outline" id="office-webhook">Notifications</button>' +
     '<button type="button" class="outline" id="office-delete"' +
     (target.Running ? ' disabled title="Wait for the current run to finish"' : '') + '>Delete office</button></div>',
     'Save office name', (v) => change({ Action: 'renameOffice', OfficeID: target.ID,
@@ -381,6 +425,24 @@ function showOfficeProperties(target) {
   };
   $('#office-delete').onclick = () => { $('#dialog').close(); confirmOfficeDeletion(target); };
   $('#office-guardrails').onclick = () => { $('#dialog').close(); showGuardrails(target); };
+  $('#office-webhook').onclick = () => { $('#dialog').close(); showWebhook(target); };
+}
+function showWebhook(target) {
+  const status = target.WebhookStatus?.startsWith('Delivered ')
+    ? 'Last delivery succeeded ' + new Date(target.WebhookStatus.slice(10)).toLocaleString() + '.'
+    : target.WebhookStatus || 'No delivery since the host started.';
+  dialog('Notifications',
+    '<p>CaptainAI posts a short message to this webhook when a question needs you, a task is done, a run fails, or a notify automation fires. Slack-style incoming webhooks that accept JSON <code>{"text"}</code> work. Messages include question and task text, so use a private channel.</p>' +
+    (target.WebhookHost ? '<p>Connected to ' + esc(target.WebhookHost) + '. ' + esc(status) +
+      '</p><button type="button" class="outline" id="webhook-remove">Remove webhook</button>' : '') +
+    field('Url', target.WebhookHost ? 'Replace with HTTPS webhook address' : 'HTTPS webhook address', '', true),
+    'Save and send test', v => change({ Action: 'webhook', OfficeID: target.ID, Revision: target.Revision, Url: v.Url }));
+  if (target.WebhookHost) $('#webhook-remove').onclick = async () => {
+    try {
+      await change({ Action: 'webhook', OfficeID: target.ID, Revision: target.Revision, Url: '' });
+      $('#dialog').close();
+    } catch (err) { $('#formerror').textContent = err.message; }
+  };
 }
 function showGuardrails(target) {
   const p = target.Guardrails || { repository: 'origin', branch: 'main', push: 'allow',
@@ -454,10 +516,12 @@ $('#pair').onclick = async () => {
       headers: { Authorization: 'Bearer ' + localStorage.getItem('captain-token') },
     });
     if (!res.ok) throw Error(await res.text());
-    const { code, origin } = await res.json();
+    const { code, origin, devices } = await res.json();
     dialog(
       'Pair a phone',
       '<p>Enter the HTTPS address that reaches this host from your phone. The link grants office control and expires in five minutes.</p>' +
+        (devices ? '<p>' + devices + (devices === 1 ? ' device is' : ' devices are') +
+          ' paired and will stay paired until you unpair. <button type="button" class="outline" id="unpair">Unpair all devices</button></p>' : '') +
         field(
           'origin',
           'Remote HTTPS address',
@@ -482,6 +546,13 @@ $('#pair').onclick = async () => {
         );
       },
     );
+    if (devices) $('#unpair').onclick = async () => {
+      try {
+        await api({}, '/api/unpair');
+        $('#dialog').close();
+        toast('All paired devices were removed.');
+      } catch (err) { $('#formerror').textContent = err.message; }
+    };
   } catch (err) {
     toast(err.message);
   }

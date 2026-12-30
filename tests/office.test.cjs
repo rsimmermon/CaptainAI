@@ -5,6 +5,16 @@ const path = require('node:path');
 const os = require('node:os');
 const { startHost } = require('../dist/host');
 const { commandFor } = require('../dist/runner');
+function savedInbox(dir) {
+  const folder = path.join(dir, 'history');
+  return fs.readdirSync(folder).flatMap((name) => {
+    const rows = [];
+    for (const line of fs.readFileSync(path.join(folder, name), 'utf8').split('\n')) {
+      if (line) rows[Number(line.slice(0, line.indexOf('\t')))] = JSON.parse(line.slice(line.indexOf('\t') + 1));
+    }
+    return rows;
+  });
+}
 function makeOffices(dir, root, runner) {
   const { Offices } = require('../dist/office');
   const host = new Offices(dir, root, runner);
@@ -837,9 +847,8 @@ test('queued uploads reach the agent and transcript as the original bytes', asyn
     assert.equal(response.status, 200);
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), expected);
   }
-  const state = JSON.parse(fs.readFileSync(path.join(dir, 'offices.json')));
   assert.deepEqual(
-    state[0].Inbox.find((x) => x.Attachments?.length).Attachments.map((f) => f.name),
+    savedInbox(dir).find((x) => x.Attachments?.length).Attachments.map((f) => f.name),
     ['pasted screenshot.png', 'notes.txt'],
   );
   const args = commandFor({ Engine: 'Codex' }, dir, 'describe', false, seen).args;
@@ -2058,4 +2067,209 @@ console.log(JSON.stringify({id:2,result:{data:[{model:'${version}',displayName:'
   assert.equal(process.env.PATH, home);
   fs.writeFileSync(path.join(home, 'codex'), '#!/bin/sh\n', { mode: 0o755 });
   assert.equal(require('../dist/catalog').launcher('Codex').executable, path.join(home, 'codex'));
+});
+test('paired devices survive a host restart until the desktop unpairs them', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-devices-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const call = (h, route, token, data) => fetch(new URL(h.url).origin + '/api/' + route, {
+    method: data ? 'POST' : 'GET',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: data ? JSON.stringify(data) : undefined });
+  let h = await startHost({ dir, root: dir, port: 0 });
+  let admin = new URL(h.url).hash.slice('#desktop='.length);
+  const { code } = await (await call(h, 'pair', admin, {})).json();
+  const { token } = await (await call(h, 'redeem', '', { code })).json();
+  assert.equal((await call(h, 'state', token)).status, 200);
+  const saved = fs.readFileSync(path.join(dir, 'devices.json'), 'utf8');
+  assert.equal(JSON.parse(saved).length, 1);
+  assert.ok(!saved.includes(token));
+  h.close();
+  fs.rmSync(path.join(dir, 'host.lock'));
+  h = await startHost({ dir, root: dir, port: 0 });
+  t.after(() => h.close());
+  assert.equal((await call(h, 'state', token)).status, 200);
+  assert.equal((await call(h, 'state', admin)).status, 401);
+  admin = new URL(h.url).hash.slice('#desktop='.length);
+  assert.equal((await (await call(h, 'pair', admin, {})).json()).devices, 1);
+  assert.equal((await call(h, 'unpair', token, {})).status, 404);
+  assert.deepEqual(await (await call(h, 'unpair', admin, {})).json(), { devices: 0 });
+  assert.equal((await call(h, 'state', token)).status, 401);
+  assert.equal(fs.readFileSync(path.join(dir, 'devices.json'), 'utf8'), '[]');
+});
+test('an office webhook announces questions, completions and failures once and hides its address', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-webhook-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const posts = [];
+  const sink = require('node:http').createServer((req, res) => {
+    let raw = '';
+    req.on('data', c => raw += c).on('end', () => { posts.push(JSON.parse(raw).text); res.end('ok'); });
+  });
+  await new Promise(ok => sink.listen(0, '127.0.0.1', ok));
+  t.after(() => sink.close());
+  const address = 'http://127.0.0.1:' + sink.address().port + '/hooks/secret-path';
+  const until = async match => {
+    for (let i = 0; i < 100 && !posts.some(p => match.test(p)); i++) await new Promise(ok => setTimeout(ok, 20));
+    assert.ok(posts.some(p => match.test(p)), 'expected ' + match + ' in ' + JSON.stringify(posts));
+  };
+  let fail = false;
+  const runner = async () => { if (fail) throw Error('engine crashed'); return '{"Reply":"Reviewed"}'; };
+  let host = makeOffices(dir, dir, runner);
+  const o = () => host.list[0];
+  const change = c => host.change({ OfficeID: o().ID, Revision: o().Revision, ...c });
+  await assert.rejects(async () => change({ Action: 'webhook', Url: 'http://example.com/hook' }), /HTTPS/);
+  await change({ Action: 'webhook', Url: address });
+  await until(/^\[Test office\] Notifications connected\.$/);
+  const shown = host.view()[0];
+  assert.equal(shown.WebhookHost, '127.0.0.1:' + sink.address().port);
+  assert.ok(!JSON.stringify(shown).includes('secret-path'));
+  await change({ Action: 'task', Task: { Title: 'Ship the report', Brief: 'Finish it', Status: 'Done', Assignee: '' } });
+  await until(/Done: Ship the report/);
+  o().Questions.push({ ID: 'q-hook', OfficeID: o().ID, AgentID: o().Lead, TaskID: '', RunID: '', State: 'open',
+    Created: new Date().toISOString(), Source: { Kind: 'review', AgentID: o().Lead, TaskID: '', Brief: '', Depth: 0 },
+    kind: 'decision', requiresHuman: true, blocking: false, checkpoint: '', requestId: '',
+    items: [{ id: 'q1', question: 'Merge the release branch?', multiSelect: false, options: [] }] });
+  fail = true;
+  await change({ Action: 'message', Text: 'Continue' });
+  await until(/Needs you: Merge the release branch\?/);
+  await until(/Failed: Orchestrator: engine crashed/);
+  for (let i = 0; i < 50 && (o().Running || o().Queue.length); i++) await new Promise(ok => setTimeout(ok, 20));
+  assert.match(host.view()[0].WebhookStatus, /^Delivered /);
+  host.stop();
+  const before = posts.length;
+  host = makeOffices(dir, dir, async () => '{"Reply":"Reviewed"}');
+  t.after(() => host.stop());
+  await change({ Action: 'renameOffice', Name: 'Renamed office' });
+  await new Promise(ok => setTimeout(ok, 150));
+  assert.deepEqual(posts.slice(before).filter(p => /Needs you|Done:/.test(p)), []);
+  await change({ Action: 'webhook', Url: '' });
+  assert.equal(host.view()[0].WebhookHost, undefined);
+});
+test('history moves to an append-only log, survives an interrupted save and compacts on load', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-history-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'offices.json');
+  const runner = async () => '{"Reply":"Reviewed"}';
+  const idle = async h => { for (let i = 0; i < 100 && (h.list[0].Running || h.list[0].Queue.length); i++) await new Promise(ok => setTimeout(ok, 10)); };
+  // An office file from an earlier host keeps its conversation inline.
+  let host = makeOffices(dir, dir, runner);
+  host.stop();
+  const legacy = JSON.parse(fs.readFileSync(file, 'utf8'));
+  legacy[0].Inbox = savedInbox(dir);
+  delete legacy[0].InboxBytes;
+  fs.rmSync(path.join(dir, 'history'), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(legacy));
+  host = makeOffices(dir, dir, runner);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file + '.pre-history', 'utf8')), legacy);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].Inbox, undefined);
+  assert.deepEqual(savedInbox(dir), legacy[0].Inbox);
+  const o = () => host.list[0];
+  for (const text of ['First', 'Second']) {
+    host.change({ Action: 'message', OfficeID: o().ID, Revision: o().Revision, Text: text });
+    await idle(host);
+  }
+  const log = path.join(dir, 'history', fs.readdirSync(path.join(dir, 'history'))[0]);
+  const lines = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).length;
+  const before = lines(), expected = JSON.parse(JSON.stringify(o().Inbox));
+  // Each save appends only what changed, and offices.json stays free of messages.
+  host.change({ Action: 'renameOffice', OfficeID: o().ID, Revision: o().Revision, Name: 'Renamed' });
+  assert.equal(lines(), before + 1);
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('"Text":"First"'));
+  expected.push(JSON.parse(JSON.stringify(o().Inbox.at(-1))));
+  host.stop();
+  // A save that appended history but never wrote offices.json is discarded on load.
+  fs.appendFileSync(log, expected.length + '\t' + JSON.stringify({ ...expected[0], Text: 'Never committed' }) + '\n{"torn');
+  host = makeOffices(dir, dir, runner);
+  assert.deepEqual(JSON.parse(JSON.stringify(o().Inbox)), expected);
+  assert.equal(lines(), before + 1);
+  host.stop();
+  // Superseded lines are dropped once they outnumber the messages they replaced.
+  const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const repeat = Array.from({ length: expected.length + 101 }, (_, i) => '0\t' + JSON.stringify({ ...expected[0], Text: 'Edit ' + i }) + '\n').join('');
+  fs.appendFileSync(log, repeat);
+  state[0].InboxBytes = fs.statSync(log).size;
+  fs.writeFileSync(file, JSON.stringify(state));
+  host = makeOffices(dir, dir, runner);
+  t.after(() => host.stop());
+  assert.equal(o().Inbox[0].Text, 'Edit ' + (expected.length + 100));
+  assert.equal(lines(), expected.length);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].InboxBytes, fs.statSync(log).size);
+  host.stop();
+  // After a plain restart, a client holding the new cursor is sent nothing again.
+  host = makeOffices(dir, dir, runner);
+  host.change({ Action: 'task', OfficeID: o().ID, Revision: o().Revision, Task: { Title: 'Kept', Brief: 'b', Status: 'To-Do', Assignee: '' } });
+  await idle(host);
+  host.stop();
+  host = makeOffices(dir, dir, runner);
+  const quiet = host.delta(host.delta('').Cursor).Offices[0];
+  assert.deepEqual([quiet.InboxChanges, quiet.TaskChanges, quiet.QuestionChanges, quiet.TaskOrder.length], [[], [], [], 1]);
+});
+test('state polling sends each message once and the client rebuilds the conversation', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-delta-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const h = await startHost({ dir, root: dir, port: 0 }, async () => '{"Reply":"Reviewed"}');
+  t.after(() => h.close());
+  const url = new URL(h.url), headers = { Authorization: 'Bearer ' + url.hash.slice(9), 'Content-Type': 'application/json' };
+  // Run the client's own merge code against the live host.
+  const context = { URLSearchParams, location: { hash: '', search: '' }, document: { querySelector: () => ({}), addEventListener() {} },
+    localStorage: { getItem: () => null }, fetch: () => new Promise(() => {}), Event, setInterval: () => {} };
+  require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8') +
+    ';this.mergeState = mergeState; this.cursor = () => stateCursor;', context);
+  let size = 0;
+  const poll = async (change) => {
+    const res = await fetch(url.origin + (change ? '/api/change' : '/api/state') + '?since=' + encodeURIComponent(context.cursor()),
+      { method: change ? 'POST' : 'GET', headers, body: change ? JSON.stringify(change) : undefined });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    size = text.length;
+    return context.mergeState(JSON.parse(text));
+  };
+  const full = async () => (await (await fetch(url.origin + '/api/state', { headers })).json())[0];
+  let [o] = await poll({ Action: 'office', Name: 'Test office', Root: dir,
+    Lead: { Name: 'Orchestrator', Engine: 'Custom', Command: process.execPath } });
+  const settle = async () => {
+    for (let i = 0; i < 100; i++) {
+      [o] = await poll();
+      if (!o.Running && !o.Queue.length) return;
+      await new Promise(ok => setTimeout(ok, 10));
+    }
+  };
+  for (let i = 0; i < 30; i++) {
+    [o] = await poll({ Action: 'message', OfficeID: o.ID, Revision: o.Revision, Text: 'Message ' + i + ' ' + 'x'.repeat(400) });
+    await settle();
+  }
+  assert.ok(o.Inbox.length > 60);
+  assert.equal(JSON.stringify(o.Inbox), JSON.stringify((await full()).Inbox));
+  // With nothing new, a poll carries no messages however long the conversation is.
+  await poll();
+  const quiet = size;
+  assert.ok(quiet < JSON.stringify(o.Inbox).length / 4, 'idle poll was ' + quiet + ' of ' + JSON.stringify(o.Inbox).length + ' bytes');
+  for (let i = 0; i < 30; i++) {
+    [o] = await poll({ Action: 'message', OfficeID: o.ID, Revision: o.Revision, Text: 'Later ' + i + ' ' + 'x'.repeat(400) });
+    await settle();
+  }
+  await poll();
+  assert.ok(size < quiet + 200, 'idle poll grew from ' + quiet + ' to ' + size);
+  assert.equal(JSON.stringify(o.Inbox), JSON.stringify((await full()).Inbox));
+  // Tasks travel once too: an edit sends that task alone and a quiet poll sends none.
+  for (const title of ['Alpha', 'Beta']) {
+    [o] = await poll({ Action: 'task', OfficeID: o.ID, Revision: o.Revision,
+      Task: { Title: title, Brief: 'y'.repeat(3000), Status: 'To-Do', Assignee: '' } });
+    await settle();
+  }
+  [o] = await poll();
+  assert.ok(size < 6000, 'idle poll with two long tasks was ' + size + ' bytes');
+  [o] = await poll({ Action: 'task', OfficeID: o.ID, Revision: o.Revision, Task: { ...o.Tasks[0], Title: 'Alpha edited' } });
+  await settle();
+  assert.deepEqual(o.Tasks.map(t => t.Title), ['Alpha edited', 'Beta']);
+  assert.equal(JSON.stringify(o.Tasks), JSON.stringify((await full()).Tasks));
+  assert.equal(JSON.stringify(o.Questions), JSON.stringify((await full()).Questions));
+  // A cursor from another host run, or none, receives the whole conversation.
+  const other = await (await fetch(url.origin + '/api/state?since=elsewhere:5', { headers })).json();
+  assert.equal(other.Offices[0].Inbox.length, o.Inbox.length);
+  // An answer that arrives after a newer one leaves the newer messages in place.
+  const held = context.cursor();
+  context.mergeState({ Cursor: held.split(':')[0] + ':1', Offices: [{ ID: o.ID, InboxLength: 1, InboxChanges: [],
+    QuestionOrder: [], QuestionChanges: [], TaskOrder: [], TaskChanges: [] }] });
+  assert.equal(context.cursor(), held);
+  assert.equal((await poll())[0].Inbox.length, o.Inbox.length);
 });

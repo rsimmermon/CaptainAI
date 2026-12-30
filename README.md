@@ -55,7 +55,7 @@ Claude context comes from the most recent model response. Codex context comes fr
 
 1. Make the host reachable through HTTPS from the phone. A private HTTPS reverse proxy can forward to the default loopback listener at `127.0.0.1:7411`. Alternatively, configure the built-in HTTPS listener using the variables below. The phone and desktop must trust its certificate.
 2. In the desktop sidebar, choose **Pair phone**, enter the reachable HTTPS origin and copy the generated link to the phone. The link is single-use and expires after five minutes.
-3. Open the link in the phone browser. Use **Add to Home Screen** for a standalone shortcut. The phone can switch offices, send messages, edit tasks and manage agents. Restarting the host invalidates paired device tokens.
+3. Open the link in the phone browser. Use **Add to Home Screen** for a standalone shortcut. The phone can switch offices, send messages, edit tasks and manage agents. A paired device stays paired across host restarts; the host stores only a hash of its token in `devices.json` in the data folder. To revoke access, choose **Pair phone → Unpair all devices** on the desktop.
 
 A paired device has operator access to every office on this host, including custom executable configuration. Share pairing links with trusted operators.
 
@@ -68,6 +68,10 @@ A paired device has operator access to every office on this host, including cust
 | `CAPTAIN_DATA` | Override the office state directory. Electron defaults to its per-user app data directory. |
 
 For a host without a desktop, `npm run host` prints a private administrator link and stores data in `~/.captainai` by default.
+
+## Office data
+
+The state directory holds `offices.json` (rosters, boards, queues, questions and automations) and a `history/` folder with one append-only conversation log per office. Each change appends only new or edited messages, and the host compacts a log at startup once superseded lines outnumber its messages. Conversation history is kept in full. The first start after upgrading from a version that stored conversations inside `offices.json` moves them into `history/` and leaves a one-time copy of the old file at `offices.json.pre-history`. To back up or move an installation, copy the whole directory with the host stopped.
 
 ## Verification
 
@@ -96,6 +100,17 @@ Intervals start one interval after enabling. Weekly schedules follow the selecte
 Event rules can watch operator prompt submission, successful turns (including questions), completed worker reports, failed turns, transitions to Done, or time spent Blocked. The changed-files condition uses paths the worker reports for that assignment. Conditions can also filter by agent, task status, existing task title, or pending questions. Open-task title checks are case-insensitive substrings. Pending-question checks use the linked task when present and otherwise the whole office.
 
 Choose a Conversations notification to avoid an additional model call, or send an instruction to the orchestrator with an optional preferred specialist. Matching worker-report instructions join the normal result review. The same rule cannot repeat within the resulting chain of automated handoffs. Each rule retains its latest 100 history entries.
+
+## Notifications
+
+To hear from an office without the app open, choose the office's properties, then **Notifications**, and enter an HTTPS webhook address. The host posts JSON `{"text": "[Office name] …"}`, the shape Slack-style incoming webhooks accept, when:
+
+- a question opens for you, including permission and push decisions;
+- a task reaches Done;
+- a run fails;
+- an automation with the **notify** action fires.
+
+Saving sends a test message, and the dialog shows whether the last delivery succeeded. Each question and each completion is announced once; questions already waiting when the host starts are not repeated. Deliveries are attempted once with a ten-second limit and are not retried. Messages contain question and task text, so point the webhook at a private channel. The address is stored with the office data and is shown to clients only as its host name.
 
 ## Permissions and guardrails
 

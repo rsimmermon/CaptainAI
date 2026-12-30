@@ -2,9 +2,12 @@ import { contextTrigger, seedOfficeRules, makeRule, nextTime, record, skipReason
 import { localExecutable } from './catalog';
 import { defaultGuardrails, guardrails, refUpdates, type Guardrails } from './guardrails';
 import { agentWorktree } from './worktree';
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import {
+  appendFileSync,
+  copyFileSync,
   existsSync,
+  truncateSync,
   rmSync,
   mkdirSync,
   readFileSync,
@@ -111,6 +114,7 @@ export interface Office {
   Guardrails?: Guardrails;
   ReceiverKeyHash?: string;
   ReceiverSeen?: string;
+  Webhook?: string;
   DailyUsage?: { day: string; agents: Record<string, number> };
   Failures?: Record<string, { reason: string; count: number; paused: boolean }>;
   ID: string;
@@ -140,6 +144,7 @@ export interface Office {
 }
 interface Change {
   RunID?: string;
+  Url?: string;
   Guardrails?: Guardrails;
   Rule?: Partial<Rule>;
   Answers?: unknown;
@@ -434,6 +439,16 @@ export class Offices {
   private stopped = false;
   private controller = new AbortController();
   private receives = new Map<string, (allow: boolean) => void>();
+  private notified = new Map<string, Set<string>>();
+  // Conversation history lives beside offices.json in one append-only file per office.
+  // A line is "<index>\t<message JSON>"; a later line for the same index replaces it.
+  // hashes detect edited messages and stamps record the save that last changed each one.
+  // rows does the same for questions and tasks, keyed "<list>:<ID>", so polls skip unchanged ones.
+  private logs = new Map<string, { bytes: number; hashes: string[]; stamps: number[];
+    rows: Map<string, { hash: string; stamp: number }> }>();
+  private epoch = randomUUID();
+  private seq = 1;
+  private hookStatus = new Map<string, string>();
   constructor(
     dir: string,
     _root: string,
@@ -442,11 +457,30 @@ export class Offices {
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.path = join(dir, 'offices.json');
-    this.list = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : [];
+    const stored: (Office & { InboxBytes?: number })[] =
+      existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : [];
+    let rewrite = false;
+    for (const o of stored) {
+      if (Array.isArray(o.Inbox)) {
+        // Earlier hosts kept history inside offices.json. Keep one copy of that file,
+        // then let the first save move the messages into the office's own log.
+        if (!existsSync(this.path + '.pre-history')) copyFileSync(this.path, this.path + '.pre-history');
+        rmSync(this.logPath(o), { force: true });
+        this.logs.set(o.ID, { bytes: 0, hashes: [], stamps: [], rows: new Map() });
+        rewrite = true;
+      } else if (this.loadLog(o, o.InboxBytes ?? 0)) rewrite = true;
+      delete o.InboxBytes;
+    }
+    this.list = stored;
+    if (rewrite) this.persist();
+    // Loaded rows count as already sent to any client of this run.
+    else for (const o of this.list) this.stampRows(o, this.seq);
     for (const o of this.list) {
       o.Automations ??= [];
       for (const t of o.Tasks) if (t.Status === 'Blocked') t.BlockedSince ??= Date.now();
       o.Questions ??= [];
+      // Anything already waiting was announced by an earlier host run.
+      this.notified.set(o.ID, new Set(this.notices(o).keys()));
       let migrated = seedOfficeRules(o);
       for (const q of o.Questions.filter(q => q.Gate && q.State === 'open')) {
         q.State = 'cancelled';
@@ -563,6 +597,7 @@ export class Offices {
     if (r.Action === 'notify') {
       event(o, 'Automation', 'You', text, s.task?.ID, [o.Lead, ...(s.agent ? [s.agent] : [])]);
       if (s.task) s.task.AutomationNotice = r.Name;
+      this.notify(o, text);
       record(r, s, 'Posted', text, now);
     } else {
       const job = target ?? review(o, 'Review this office automation.', s.task?.ID);
@@ -818,11 +853,35 @@ export class Offices {
     message.Attachments = files;
     this.save(o);
   }
-  view() {
+  // A client that already holds this host's history sends back the cursor from its last
+  // answer and receives only the messages saved since. Any other cursor gets everything.
+  delta(since: string) {
+    const [epoch, at] = since.split(':'), from = Number(at);
+    return {
+      Cursor: this.epoch + ':' + this.seq,
+      Offices: this.view(epoch === this.epoch && Number.isSafeInteger(from) && from > 0 ? from : undefined),
+    };
+  }
+  view(from?: number) {
     return this.list.map((o) => {
-      const { Sessions, SessionNotes, Flight, ReceiverKeyHash, ...office } = o;
+      const { Sessions, SessionNotes, Flight, ReceiverKeyHash, Webhook, ...office } = o;
+      const log = from === undefined ? undefined : this.logs.get(o.ID);
       return {
         ...office,
+        ...(log && {
+          Inbox: undefined,
+          InboxLength: o.Inbox.length,
+          InboxChanges: o.Inbox.flatMap((m, i): [number, Message][] => (log.stamps[i] > from! ? [[i, m]] : [])),
+          Questions: undefined,
+          QuestionOrder: o.Questions.map((q) => q.ID),
+          QuestionChanges: o.Questions.filter((q) => (log.rows.get('Questions:' + q.ID)?.stamp ?? Infinity) > from!),
+          Tasks: undefined,
+          TaskOrder: o.Tasks.map((t) => t.ID),
+          TaskChanges: o.Tasks.filter((t) => (log.rows.get('Tasks:' + t.ID)?.stamp ?? Infinity) > from!),
+        }),
+        // The address can carry a credential, so clients see only where it points.
+        WebhookHost: Webhook ? new URL(Webhook).host : undefined,
+        WebhookStatus: this.hookStatus.get(o.ID),
         SteerRunID: this.steering(o) ? office.Running?.RunID : undefined,
         ReceiverPaired: Boolean(ReceiverKeyHash),
         Agents: office.Agents.map((agent) => {
@@ -853,9 +912,106 @@ export class Offices {
     }
     o.Revision++;
     this.persist();
+    const notices = this.notices(o), known = this.notified.get(o.ID);
+    if (known) for (const [key, text] of notices) if (!known.has(key)) this.notify(o, text);
+    this.notified.set(o.ID, new Set(notices.keys()));
+  }
+  // Conditions the operator hears about once: each open question and each completed task.
+  private notices(o: Office) {
+    const found = new Map<string, string>();
+    for (const q of o.Questions)
+      if (q.State === 'open') found.set('question:' + q.ID, 'Needs you: ' + q.items.map(i => i.question).join(' / '));
+    for (const t of o.Tasks) if (t.Status === 'Done') found.set('done:' + t.ID, 'Done: ' + t.Title);
+    return found;
+  }
+  private notify(o: Office, text: string) {
+    if (!o.Webhook || this.stopped) return;
+    const id = o.ID;
+    const finish = (state: string) => { if (!this.stopped) this.hookStatus.set(id, state); };
+    fetch(o.Webhook, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '[' + o.Name + '] ' + (text.length > 1500 ? text.slice(0, 1500) + '…' : text) }),
+    }).then(
+      async r => { await r.body?.cancel(); finish(r.ok ? 'Delivered ' + new Date().toISOString() : 'Failed: HTTP ' + r.status); },
+      e => finish('Failed: ' + (e instanceof Error ? e.message : String(e))),
+    );
+  }
+  private logPath(o: Office) {
+    return join(dirname(this.path), 'history', fingerprint(o.ID).slice(0, 32) + '.jsonl');
+  }
+  // Reads the part of the log that offices.json vouches for. Returns true when the
+  // file was rewritten and offices.json must record its new length.
+  private loadLog(o: Office, bytes: number) {
+    const file = this.logPath(o), hashes: string[] = [];
+    o.Inbox = [];
+    let size = 0, lines = 0;
+    if (existsSync(file)) {
+      let data = readFileSync(file);
+      // Lines past the recorded length belong to a save that never finished.
+      if (bytes < data.length) data = data.subarray(0, bytes);
+      let start = 0;
+      while (start < data.length) {
+        const end = data.indexOf(10, start);
+        if (end < 0) break;
+        const line = data.toString('utf8', start, end), tab = line.indexOf('\t'), index = Number(line.slice(0, tab));
+        let message: Message;
+        try { message = JSON.parse(line.slice(tab + 1)); } catch { break; }
+        if (tab < 1 || !Number.isInteger(index) || index < 0 || index > o.Inbox.length) break;
+        o.Inbox[index] = message;
+        hashes[index] = createHash('sha1').update(line.slice(tab + 1)).digest('base64');
+        lines++;
+        start = end + 1;
+      }
+      size = start;
+      if (size < statSync(file).size) truncateSync(file, size);
+    }
+    const log = { bytes: size, hashes, stamps: o.Inbox.map(() => this.seq), rows: new Map() };
+    this.logs.set(o.ID, log);
+    if (lines <= o.Inbox.length * 2 + 100) return false;
+    // Drop superseded lines once they outnumber the messages they replaced.
+    const compact = o.Inbox.map((m, i) => i + '\t' + JSON.stringify(m) + '\n').join('');
+    writeFileSync(file + '.tmp', compact, { mode: 0o600 });
+    renameSync(file + '.tmp', file);
+    log.bytes = Buffer.byteLength(compact);
+    return true;
+  }
+  private stampRows(o: Office, seq: number) {
+    const log = this.logs.get(o.ID)!, rows = new Map<string, { hash: string; stamp: number }>();
+    for (const kind of ['Questions', 'Tasks'] as const)
+      for (const row of o[kind] ?? []) {
+        const key = kind + ':' + row.ID, hash = createHash('sha1').update(JSON.stringify(row)).digest('base64');
+        const known = log.rows.get(key);
+        rows.set(key, known?.hash === hash ? known : { hash, stamp: seq });
+      }
+    log.rows = rows;
   }
   private persist() {
-    writeFileSync(this.path + '.tmp', JSON.stringify(this.list), { mode: 0o600 });
+    const seq = ++this.seq;
+    mkdirSync(join(dirname(this.path), 'history'), { recursive: true, mode: 0o700 });
+    // History is appended first. offices.json then records how much of each log is
+    // valid, so a save interrupted between the two leaves the previous state intact.
+    const rows = this.list.map((o) => {
+      let log = this.logs.get(o.ID);
+      if (!log) this.logs.set(o.ID, (log = { bytes: 0, hashes: [], stamps: [], rows: new Map() }));
+      this.stampRows(o, seq);
+      let added = '';
+      for (let i = 0; i < o.Inbox.length; i++) {
+        const json = JSON.stringify(o.Inbox[i]), hash = createHash('sha1').update(json).digest('base64');
+        if (log.hashes[i] === hash) continue;
+        log.hashes[i] = hash;
+        log.stamps[i] = seq;
+        added += i + '\t' + json + '\n';
+      }
+      if (added) {
+        if (!log.bytes) rmSync(this.logPath(o), { force: true });
+        appendFileSync(this.logPath(o), added, { mode: 0o600 });
+        log.bytes += Buffer.byteLength(added);
+      }
+      const { Inbox, ...rest } = o;
+      return { ...rest, InboxBytes: log.bytes };
+    });
+    writeFileSync(this.path + '.tmp', JSON.stringify(rows), { mode: 0o600 });
     renameSync(this.path + '.tmp', this.path);
   }
   pairReceiver(id: string) {
@@ -989,6 +1145,8 @@ export class Offices {
           releaseSession(o.ID + '/' + a.ID + suffix);
           releaseClaude(o.ID + '/' + a.ID + suffix);
         }
+      rmSync(this.logPath(o), { force: true });
+      this.logs.delete(o.ID);
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(o.ID))
         rmSync(join(dirname(this.path), 'attachments', o.ID), { recursive: true, force: true });
       return;
@@ -1006,6 +1164,25 @@ export class Offices {
           throw Error('Custom commands cannot enforce provider approvals or report token usage. Change their engine first.');
         o.Guardrails = policy;
         event(o, 'You', 'Office', 'Updated office permissions and guardrails.');
+        break;
+      }
+      case 'webhook': {
+        const raw = typeof c.Url === 'string' ? c.Url.trim() : '';
+        this.hookStatus.delete(o.ID);
+        if (!raw) {
+          if (!o.Webhook) throw Error('Enter a webhook address.');
+          delete o.Webhook;
+          event(o, 'You', 'Office', 'Removed the notification webhook.');
+          break;
+        }
+        let url: URL;
+        try { url = new URL(raw); } catch { throw Error('Enter a valid webhook address.'); }
+        const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+        if (raw.length > 2000 || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)))
+          throw Error('Use an HTTPS webhook address.');
+        o.Webhook = url.href;
+        event(o, 'You', 'Office', 'Connected a notification webhook to ' + url.host + '.');
+        this.notify(o, 'Notifications connected.');
         break;
       }
       case 'resumeGuardrail': {
@@ -1691,6 +1868,7 @@ export class Offices {
         j.TaskID,
         [a.ID, ...(j.Kind === 'work' ? [o.Lead] : [])],
       );
+      this.notify(o, 'Failed: ' + o.Inbox.at(-1)!.Text);
       if (
         task &&
         task.Status !== 'Done' &&
