@@ -1050,6 +1050,9 @@ test('agent cards and navigation share status and measured context percentages',
   }
   o.Running = { AgentID: 'a' };
   assert.equal(ctx.agentStatus(a), 'Working');
+  o.Running = { AgentID: 'a', Kind: 'compact' };
+  assert.equal(ctx.agentStatus(a), 'Compacting');
+  assert.match(ctx.rosterRow(a, false), /data-state="Compacting"/);
 });
 
 test('Agents navigation and disclosure act independently of the saved rail width', () => {
@@ -2272,4 +2275,54 @@ test('state polling sends each message once and the client rebuilds the conversa
     QuestionOrder: [], QuestionChanges: [], TaskOrder: [], TaskChanges: [] }] });
   assert.equal(context.cursor(), held);
   assert.equal((await poll())[0].Inbox.length, o.Inbox.length);
+});
+test('a failing verify command keeps the orchestrator from marking a task Done until it passes', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-verify-'));
+  let dispatch = true, host;
+  const seen = [];
+  host = makeOffices(dir, dir, async (agent, cwd, prompt, worker) => {
+    if (worker) return 'Work completed.';
+    seen.push(prompt);
+    const o = host.list[0], task = { ID: o.Tasks[0]?.ID, Title: 'Run tests', Brief: 'Make them pass', Assignee: o.Agents[1].ID };
+    if (!dispatch) return JSON.stringify({ Reply: 'All finished.', Task: { ...task, Status: 'Done' } });
+    dispatch = false;
+    return JSON.stringify({ Task: task, Dispatch: true });
+  });
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const o = host.list[0];
+  const edit = v => host.change({ OfficeID: o.ID, Revision: o.Revision, ...v });
+  const idle = async () => { for (let i = 0; i < 300 && (o.Running || o.Queue.length); i++) await new Promise(ok => setTimeout(ok, 10)); };
+  const base = require('../dist/guardrails').defaultGuardrails;
+  assert.throws(() => edit({ Action: 'guardrails', Guardrails: { ...base, verifyArgs: ['test'] } }), /command before its arguments/);
+  assert.throws(() => edit({ Action: 'guardrails', Guardrails: { ...base, tokenPrice: -1 } }), /token price/);
+  edit({ Action: 'guardrails', Guardrails: { ...base, tokenPrice: 12.5, verifyCommand: process.execPath,
+    verifyArgs: ['-e', "console.log('checked in ' + require('path').basename(process.cwd())); process.exit(require('fs').existsSync('pass') ? 0 : 3)"] } });
+  assert.equal(o.Guardrails.tokenPrice, 12.5);
+  edit({ Action: 'agent', Agent: { Name: 'Worker', Engine: 'Codex' } });
+  edit({ Action: 'message', Text: 'Run the tests' });
+  await idle();
+  const task = () => o.Tasks[0];
+  assert.equal(task().Verification.ok, false);
+  assert.match(task().Verification.summary, /^Exit code 3\.\nchecked in captain-verify-/);
+  assert.notEqual(task().Status, 'Done');
+  const failed = o.Inbox.find(m => m.From === 'Host' && m.Text.startsWith('Verification failed after Worker'));
+  assert.match(failed.Text, /will not accept Done/);
+  // The orchestrator was told why, asked once to correct itself, then the operator was told.
+  assert.ok(seen.some(p => p.includes('cannot be Done')));
+  assert.match(o.Inbox.at(-1).Text, /Invalid orchestrator decision.*verification command failed/);
+  assert.ok(o.Inbox.at(-1).RetryJob);
+  // Once the command passes after a new work turn, the same decision is accepted.
+  fs.writeFileSync(path.join(dir, 'pass'), '');
+  dispatch = true;
+  edit({ Action: 'message', Text: 'Try again' });
+  await idle();
+  assert.equal(task().Verification.ok, true);
+  assert.equal(task().Status, 'Done');
+  assert.ok(o.Inbox.some(m => m.From === 'Host' && m.Text.startsWith('Verification passed after Worker')));
+  // The operator keeps the final say: a failed check does not stop a manual Done.
+  edit({ Action: 'task', Task: { Title: 'Manual', Brief: '', Status: 'To-Do', Assignee: '' } });
+  await idle();
+  o.Tasks[1].Verification = { ok: false, at: new Date().toISOString(), summary: 'Exit code 1.' };
+  edit({ Action: 'task', Task: { ...o.Tasks[1], Status: 'Done' } });
+  assert.equal(o.Tasks[1].Status, 'Done');
 });

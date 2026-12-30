@@ -7,6 +7,11 @@ export interface Guardrails {
   failureLimit: number;
   dailyTokens: number;
   agentDailyTokens: number;
+  // Run by the host in the worker's folder after each completed work turn.
+  verifyCommand?: string;
+  verifyArgs?: string[];
+  // Operator's own estimate, in US dollars per million reported tokens.
+  tokenPrice?: number;
 }
 
 export const defaultGuardrails: Guardrails = {
@@ -27,8 +32,18 @@ export function guardrails(input: Partial<Guardrails> | undefined): Guardrails {
     if (!Number.isSafeInteger(n) || n! < 0) throw Error('Limits must be nonnegative whole numbers.');
   const native = input.native ?? 'default';
   if (!['default', 'ask', 'block', 'files'].includes(native)) throw Error('Choose a provider approval mode.');
+  const verifyCommand = typeof input.verifyCommand === 'string' ? input.verifyCommand.trim() : '';
+  const verifyArgs = input.verifyArgs ?? [];
+  if (verifyCommand.length > 500 || /[\x00-\x1f]/.test(verifyCommand) || !Array.isArray(verifyArgs) ||
+      verifyArgs.length > 64 || verifyArgs.some(a => typeof a !== 'string' || a.length > 2000 || a.includes('\0')))
+    throw Error('Enter a verification command with one argument per line.');
+  if (!verifyCommand && verifyArgs.length) throw Error('Enter the verification command before its arguments.');
+  const tokenPrice = input.tokenPrice ?? 0;
+  if (typeof tokenPrice !== 'number' || !Number.isFinite(tokenPrice) || tokenPrice < 0 || tokenPrice > 100000)
+    throw Error('Enter a token price of zero or more.');
   return { version: 1, repository, branch, push: input.push!, native, failureLimit: input.failureLimit!,
-    dailyTokens: input.dailyTokens!, agentDailyTokens: input.agentDailyTokens! };
+    dailyTokens: input.dailyTokens!, agentDailyTokens: input.agentDailyTokens!,
+    ...(verifyCommand && { verifyCommand, verifyArgs }), ...(tokenPrice && { tokenPrice }) };
 }
 
 export interface RefUpdate { old: string; next: string; ref: string }

@@ -353,6 +353,7 @@
   background: var(--idle);
 }
 .session-status[data-state='Working'] i,
+.session-status[data-state='Compacting'] i,
 .waiting-turn i {
   background: var(--run);
 }
@@ -1047,7 +1048,8 @@ body.home-open {
   color: #854d0e;
   background: #fbecd6;
 }
-.roster-card .session-status[data-state='Working'] {
+.roster-card .session-status[data-state='Working'],
+.roster-card .session-status[data-state='Compacting'] {
   color: #22613d;
   background: #e4f2e8;
 }

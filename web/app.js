@@ -444,6 +444,9 @@ function showWebhook(target) {
     } catch (err) { $('#formerror').textContent = err.message; }
   };
 }
+function tokenCost(tokens, price) {
+  return price ? ' · about $' + ((tokens * price) / 1e6).toFixed(2) : '';
+}
 function showGuardrails(target) {
   const p = target.Guardrails || { repository: 'origin', branch: 'main', push: 'allow',
     failureLimit: 0, dailyTokens: 0, agentDailyTokens: 0 };
@@ -464,13 +467,21 @@ function showGuardrails(target) {
     '<fieldset><legend>Run limits</legend><p>Zero disables a limit. Daily limits pause new turns and reset at midnight UTC.</p>' +
     limit('failureLimit', 'Pause a task after repeated worker failures') +
     limit('dailyTokens', 'Reported tokens per office per day') + limit('agentDailyTokens', 'Reported tokens per agent per day') +
+    '<label>Estimated price per million tokens (US dollars, zero hides cost)<input type="number" min="0" step="any" required name="tokenPrice" value="' + esc(p.tokenPrice || 0) + '"></label>' +
     target.Agents.map(a => '<p>' + esc(a.Name) + ' · ' + (a.Engine === 'Custom' ? 'usage unavailable' :
-      (counts[a.ID] || 0).toLocaleString() + ' tokens today') + '</p>').join('') +
+      (counts[a.ID] || 0).toLocaleString() + ' tokens today' + tokenCost(counts[a.ID] || 0, p.tokenPrice)) + '</p>').join('') +
+    (p.tokenPrice ? '<p>Office today · ' + Object.values(counts).reduce((n, v) => n + v, 0).toLocaleString() + ' tokens' +
+      tokenCost(Object.values(counts).reduce((n, v) => n + v, 0), p.tokenPrice) + '</p>' : '') +
     paused.map(([id]) => '<button type="button" class="outline" data-guard-resume="' + esc(id) + '">Resume ' +
-      esc(target.Tasks.find(t => t.ID === id)?.Title || 'task') + '</button>').join('') + '</fieldset>',
+      esc(target.Tasks.find(t => t.ID === id)?.Title || 'task') + '</button>').join('') + '</fieldset>' +
+    '<fieldset><legend>Verify worker results</legend><p>After each completed work turn the host runs this command in the worker’s folder and gives the orchestrator the result with the workspace’s latest commit and uncommitted files. While it fails, the orchestrator cannot mark that task Done. Leave the command empty to turn this off. The command runs without a shell; for a shell line use an executable such as /bin/zsh with the arguments -lc and the line.</p>' +
+    field('verifyCommand', 'Executable', p.verifyCommand || '') +
+    area('verifyArgs', 'Arguments, one per line', (p.verifyArgs || []).join('\n')) + '</fieldset>',
     'Save guardrails', v => change({ Action: 'guardrails', OfficeID: target.ID, Revision: target.Revision,
       Guardrails: { version: 1, repository: v.repository, branch: v.branch, push: v.push, native: v.native,
-        failureLimit: Number(v.failureLimit), dailyTokens: Number(v.dailyTokens), agentDailyTokens: Number(v.agentDailyTokens) } }));
+        failureLimit: Number(v.failureLimit), dailyTokens: Number(v.dailyTokens), agentDailyTokens: Number(v.agentDailyTokens),
+        tokenPrice: Number(v.tokenPrice), verifyCommand: v.verifyCommand,
+        verifyArgs: v.verifyArgs.split('\n').filter(Boolean) } }));
   document.querySelectorAll('[data-guard-resume]').forEach(b => b.onclick = async () => {
     try { await change({ Action: 'resumeGuardrail', OfficeID: target.ID, Revision: target.Revision, ID: b.dataset.guardResume });
       $('#dialog').close(); } catch (err) { $('#formerror').textContent = err.message; }
@@ -620,7 +631,7 @@ function inboxFilter(mode) {
 }
 function agentStatus(a) {
   if (pendingQuestions(a).length) return 'Needs You';
-  if (office.Running?.AgentID === a.ID) return 'Working';
+  if (office.Running?.AgentID === a.ID) return office.Running.Kind === 'compact' ? 'Compacting' : 'Working';
   const tasks = tasksFor(a);
   if (
     tasks.some(
@@ -1369,6 +1380,8 @@ function render() {
                   '</b><small>' +
                   esc(nameOf(t.Assignee)) +
                   (t.AutomationNotice ? ' · ⚑ ' + esc(t.AutomationNotice) : '') +
+                  (t.Verification && office.Guardrails?.verifyCommand
+                    ? ' · ' + (t.Verification.ok ? '✓ Verified' : '✗ Verification failed') : '') +
                   '</small></button>' +
                   questionList(pendingQuestions().filter((q) => q.TaskID === t.ID)),
               )
