@@ -61,7 +61,7 @@ export interface Agent {
   Role?: string;
   Description?: string;
   Goals?: string;
-  Engine: 'Codex' | 'Claude' | 'Custom';
+  Engine: 'Codex' | 'Claude' | 'Antigravity' | 'Custom';
   Model: string;
   Effort: string;
   Command: string;
@@ -675,7 +675,7 @@ export class Offices {
   private queueCompact(o: Office, r: Rule, lane: string, trigger: 'turn' | 'timer', now: number, due?: number) {
     const stored = o.Sessions?.[lane];
     const agent = o.Agents.find(a => a.ID === lane.split('/')[0]);
-    if (!stored || stored.compacted || !agent || agent.Engine === 'Custom' ||
+    if (!stored || stored.compacted || !agent || agent.Engine === 'Custom' || agent.Engine === 'Antigravity' ||
         (r.Agent && agent.ID !== r.Agent) || contextTrigger(r, stored.usage, agent.Model) !== trigger) return;
     const signal: Signal = { when: 'context', agent: agent.ID, due };
     const reason = skipReason(o, r, signal);
@@ -1164,7 +1164,7 @@ export class Offices {
       if (this.list.some((o) => o.Root === root))
         throw Error('An office already uses this repo folder.');
       const setup = c.Lead;
-      if (!setup || !['Claude', 'Codex', 'Custom'].includes(setup.Engine || ''))
+      if (!setup || !['Claude', 'Codex', 'Antigravity', 'Custom'].includes(setup.Engine || ''))
         throw Error('Choose an orchestrator engine.');
       if (setup.Engine === 'Custom' && !localExecutable(required(setup.Command, 'an executable'), root))
         throw Error('Choose an executable installed on the office host.');
@@ -1235,6 +1235,8 @@ export class Offices {
         if (o.Running || o.Questions.some(q => q.Gate && q.State === 'open'))
           throw Error('Wait for the current run and pending push decisions to finish.');
         const policy = guardrails(c.Guardrails);
+        if (policy.native === 'ask' && o.Agents.some(a => a.ID !== o.Lead && a.Engine === 'Antigravity'))
+          throw Error('Antigravity workers cannot send approval requests. Use another approval mode.');
         if (policy.native === 'files' && o.Agents.some(a => a.ID !== o.Lead && a.Engine !== 'Claude'))
           throw Error('Restricted file tools require Claude for every worker.');
         if ((policy.native !== 'default' || policy.dailyTokens || policy.agentDailyTokens) &&
@@ -1389,11 +1391,13 @@ export class Offices {
       }
       case 'agent': {
         const a = c.Agent;
-        if (!a || !['Claude', 'Codex', 'Custom'].includes(a.Engine))
+        if (!a || !['Claude', 'Codex', 'Antigravity', 'Custom'].includes(a.Engine))
           throw Error('Choose an engine.');
         if (a.Engine === 'Custom' && (o.Guardrails?.dailyTokens || o.Guardrails?.agentDailyTokens ||
             (o.Guardrails?.native && o.Guardrails.native !== 'default')))
           throw Error('Custom commands do not support this office’s provider approvals or token limits.');
+        if (o.Guardrails?.native === 'ask' && a.ID !== o.Lead && a.Engine === 'Antigravity')
+          throw Error('Antigravity workers cannot send approval requests. Choose another approval mode first.');
         if (o.Guardrails?.native === 'files' && a.ID !== o.Lead && a.Engine !== 'Claude')
           throw Error('Restricted file tools require a Claude worker.');
         const old = o.Agents.find((v) => v.ID === a.ID);

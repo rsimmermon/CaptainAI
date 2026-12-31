@@ -1459,7 +1459,7 @@ test('agent catalog endpoint scopes choices to the host and rejects unavailable 
   assert.equal((await fetch(url.origin + '/api/engines')).status, 401);
   const catalog = await (await fetch(url.origin + '/api/engines', { headers })).json();
   for (const engine of catalog) {
-    assert.ok(['Codex', 'Claude'].includes(engine.engine));
+    assert.ok(['Codex', 'Claude', 'Antigravity'].includes(engine.engine));
     assert.ok(engine.models.every((m) => typeof m.id === 'string' && typeof m.label === 'string'));
   }
   assert.deepEqual(await (await fetch(url.origin + '/api/state', { headers })).json(), []);
@@ -2672,4 +2672,96 @@ test('a finished tool call joins its output to the step that announced it', asyn
   assert.ok(!Number.isNaN(Date.parse(during.Started)));
   assert.equal(during.RunID, steps[1].RunID);
   assert.ok(prompts.every(p => !p.includes('1 failing') && !p.includes('Compare the two validators')));
+});
+
+test('Antigravity turns are read-only for the orchestrator and follow the worker approval mode', () => {
+  const { antigravityArgs } = require('../dist/antigravity');
+  const settings = { Model: '', Effort: 'medium' };
+  const denied = args => JSON.parse(args.find(a => a.startsWith('--settings='))?.slice(11) || 'null')?.permissions.deny;
+  const orchestrator = antigravityArgs(settings, false);
+  assert.ok(denied(orchestrator).includes('write_file(*)') && denied(orchestrator).includes('command(*)'));
+  assert.ok(!orchestrator.includes('--mode=accept-edits'));
+  assert.ok(orchestrator.includes('--effort=medium'));
+  const worker = antigravityArgs(settings, true);
+  assert.ok(worker.includes('--mode=accept-edits'));
+  assert.equal(denied(worker), undefined);
+  assert.ok(denied(antigravityArgs(settings, true, 'block')).includes('write_file(*)'));
+  assert.throws(() => antigravityArgs(settings, true, 'ask'), /Needs You/);
+  // A model ID that names its effort cannot take a second one.
+  const suffixed = antigravityArgs({ Model: 'gemini-4-carbon-low', Effort: 'medium' }, true);
+  assert.ok(suffixed.includes('--model=gemini-4-carbon-low'));
+  assert.ok(!suffixed.some(a => a.startsWith('--effort')));
+});
+
+test('an Antigravity turn sends the prompt on stdin, resumes its conversation and records its steps', async (t) => {
+  const { antigravityTurn } = require('../dist/antigravity');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-agy-'));
+  t.after(() => fs.rmSync(dir, {recursive:true,force:true}));
+  const mock = path.join(dir, 'agy-mock.js');
+  fs.writeFileSync(mock, `
+const args = process.argv.slice(2);
+const resumed = args.find(a => a.startsWith('--conversation='))?.slice(15);
+let input = '';
+process.stdin.on('data', d => input += d);
+process.stdin.on('end', () => {
+  const prompt = JSON.parse(input).message.content;
+  const send = value => console.log(JSON.stringify(value));
+  const fail = error => { send({event:'result',result:{status:'ERROR',response:'',error}}); process.exitCode = 1; };
+  if (resumed === 'gone') return fail('conversation "gone" not found');
+  send({event:'init',conversation_id:resumed || 'talk-1'});
+  if (prompt.includes('REFUSED'))
+    return send({event:'result',result:{status:'SUCCESS',response:'',denied_actions:[{action:'command',display_name:'Bash'}]}});
+  const step = (step_update) => send({event:'step_update',step_update});
+  step({step_index:1,state:'ACTIVE',step_type:'tool',tool_name:'run_command',
+    tool_info:{parameters:{CommandLine:'git status'}}});
+  step({step_index:1,state:'DONE',step_type:'tool',tool_name:'run_command',duration_seconds:1.5,
+    tool_info:{parameters:{CommandLine:'git status'},output:'clean'}});
+  step({step_index:2,state:'ACTIVE',step_type:'agent_response',text_delta:'Long prompt '});
+  step({step_index:2,state:'DONE',step_type:'agent_response',text_delta:'received.',
+    usage:{total_tokens:1200,cache_read_tokens:300}});
+  send({event:'result',result:{status:'SUCCESS',response:'Read ' + prompt.length + ' characters.\\n',
+    usage:{total_tokens:5000,cache_read_tokens:1000}}});
+});
+`);
+  const seen = { records: [], unavailable: 0, metered: [], usage: [], activity: [] };
+  const turn = (prompt, id) => antigravityTurn('Ada', process.execPath, [mock], dir, prompt, true, {
+    key: 'k', id, keepWarm: false,
+    record: value => seen.records.push(value),
+    unavailable: () => seen.unavailable++,
+    meter: (value, cumulative) => seen.metered.push([value, cumulative]),
+  }, new AbortController().signal, {
+    usage: value => seen.usage.push(value),
+    activity: (message, tool) => seen.activity.push([message, tool]),
+  });
+  // Longer than a Windows command line allows.
+  const long = 'x'.repeat(100000);
+  const reply = await turn(long);
+  assert.ok(Number(reply.match(/\d+/)[0]) > long.length);
+  assert.deepEqual(seen.records, ['talk-1']);
+  assert.deepEqual(seen.metered, [[6000, true]]);
+  assert.deepEqual(seen.usage, ['1,500 tokens']);
+  assert.deepEqual(seen.activity.map(([message]) => message), ['Using run_command.', '', 'Long prompt received.']);
+  assert.equal(seen.activity[0][1].detail, 'git status');
+  assert.equal(seen.activity[1][1].output, 'clean');
+  assert.equal(seen.activity[1][1].id, seen.activity[0][1].id);
+  await turn('again', 'talk-7');
+  assert.equal(seen.records.at(-1), 'talk-7');
+  await assert.rejects(turn('REFUSED'), /refused permission \(Bash\).*permissions\.allow/);
+  assert.equal(seen.unavailable, 0);
+  await assert.rejects(turn('hello', 'gone'), /not found/);
+  assert.equal(seen.unavailable, 1);
+});
+
+test('an office accepts Antigravity agents and keeps their workers out of Ask mode', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-agy-office-'));
+  const host = makeOffices(dir, dir, async () => '{"Reply":"ok"}');
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const o = host.list[0];
+  host.change({ Action: 'agent', OfficeID: o.ID, Revision: o.Revision, Agent: { Name: 'Ada', Engine: 'Antigravity' } });
+  assert.equal(o.Agents[1].Engine, 'Antigravity');
+  const { defaultGuardrails } = require('../dist/guardrails');
+  const set = native => host.change({ Action: 'guardrails', OfficeID: o.ID, Revision: o.Revision,
+    Guardrails: { ...defaultGuardrails, native } });
+  assert.throws(() => set('ask'), /Antigravity workers/);
+  set('block');
 });

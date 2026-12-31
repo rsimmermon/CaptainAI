@@ -473,7 +473,7 @@ function showGuardrails(target) {
     '</p><button type="button" class="outline" id="receiver-setup">Receiver setup</button></fieldset>' +
     '<fieldset><legend>Worker permissions</legend>' +
     select('native', 'Provider approval requests', [['default','Provider defaults · Claude auto review'],['ask','Ask me for Bash, Edit and Write'],['block','Decline requests'],['files','Restricted file tools · Claude workers']], p.native || 'default') +
-    '<p>Claude workers use provider auto review for routine commands and send permission requests to Needs You. Ask mode requires approval for Bash, Edit and Write. Restricted file tools confine Claude workers to workspace reads and approved edits, with shell tools disabled. Codex reviews untrusted commands when Ask mode is selected.</p></fieldset>' +
+    '<p>Claude workers use provider auto review for routine commands and send permission requests to Needs You. Ask mode requires approval for Bash, Edit and Write. Restricted file tools confine Claude workers to workspace reads and approved edits, with shell tools disabled. Codex reviews untrusted commands when Ask mode is selected. Antigravity workers edit files under provider defaults, run only commands its own settings allow, and cannot use Ask or restricted modes.</p></fieldset>' +
     '<fieldset><legend>Run limits</legend><p>Zero disables a limit. Daily limits pause new turns and reset at midnight UTC.</p>' +
     select('interrupted', 'After a run is interrupted by closing or restarting the app', [['ask','Ask me whether to resume'],['resume','Resume automatically']], p.interrupted || 'ask') +
     '<p>Resuming sends the agent back to the same turn in its saved session and tells it to check what is already done first. After two automatic attempts on one turn, or for a custom command, CaptainAI asks you.</p>' +
@@ -2019,6 +2019,7 @@ async function editAgent(a = { Effort: 'medium' }, target = office) {
       const values = Object.fromEntries(new FormData($('#form')));
       note.textContent = values.Engine === 'Codex' ? 'Model and reasoning effort are sent when the turn starts.' :
         values.Engine === 'Claude' ? 'Shown for a launch without attachments. A warm session reuses its running process.' :
+        values.Engine === 'Antigravity' ? 'The prompt is sent on standard input. Shell commands need an allow rule in Antigravity settings.' :
         'Task-specific values are filled in at launch.';
       if (!values.Engine || (values.Engine === 'Custom' && !values.Command.trim())) {
         code.textContent = values.Engine ? 'Enter an executable to preview its command.' : 'Choose an engine.';
