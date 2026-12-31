@@ -673,6 +673,16 @@ body.home-open {
   display: flex;
   flex-direction: column;
 }
+.home-activity {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 10px 18px;
+}
+.home-activity h2 { font-size: 16px; margin: 8px 0; }
+.home-activity p, .home-activity ul { margin: 6px 0; }
+.home-activity .waiting-turn { flex-wrap: wrap; }
 .home-panes .surface {
   height: auto;
   min-height: 0;

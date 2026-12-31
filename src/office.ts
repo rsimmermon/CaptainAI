@@ -1795,7 +1795,7 @@ export class Offices {
           : undefined;
       let prompt =
         j.Kind === 'work'
-          ? 'Perform this assignment in the office repo. Your orchestrator assigns all work. Report only to the orchestrator with results, verification, blockers and any next step you recommend. For files created for the operator, return JSON with Report and Outputs (an array of actual file paths relative to your working directory). Stay within this assignment. Your role profile: ' +
+          ? 'Perform this assignment in the office repo. Your orchestrator assigns all work. Report only to the orchestrator with results, verification, blockers and any next step you recommend. For files created for the operator, return JSON with Report and Outputs (an array of actual file paths relative to your working directory). When reporting on a pull request, distinguish checks that are pending from no checks reported. If no checks are reported, return the PR link and that observation promptly unless the operator explicitly requested a wait. Stay within this assignment. Your role profile: ' +
             roleBrief +
             ' ' +
             protocol +

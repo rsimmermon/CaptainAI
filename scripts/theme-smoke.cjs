@@ -202,6 +202,19 @@ app.whenReady().then(async () => {
             `document.querySelector('[data-page="${page}"]').click()`);
           await waitFor(window, `document.querySelector('#page').textContent === '${page}'`);
           if (page === 'Version Control') await waitFor(window, "!!document.querySelector('.pr-results ul')");
+          if (page === 'Home') {
+            await window.webContents.executeJavaScript(`(() => {
+              const worker = { ...office.Agents[0], ID: 'sample-worker', Name: 'Marcus' };
+              const preview = { ...office, Revision: office.Revision + 1,
+                Agents: [...office.Agents.filter(a => a.ID !== worker.ID), worker], Tasks: [{ ID: 'task', Title: 'Publish the feature branch', Status: 'In-Progress', Assignee: worker.ID }],
+                Running: { AgentID: worker.ID, TaskID: 'task', RunID: 'sample-run', Kind: 'work' },
+                Inbox: [{ From: worker.Name, Text: 'PR #4 is open. Waiting for CI.', RunID: 'sample-run', Time: new Date().toISOString() }] };
+              update([preview]);
+              const panel = document.querySelector('.home-activity');
+              if (!panel?.textContent.includes('PR #4 is open') || panel.scrollWidth > panel.clientWidth + 2)
+                throw Error('Active worker progress missing or overflowing');
+            })()`);
+          }
           const state = await window.webContents.executeJavaScript(`({
             theme: document.documentElement.dataset.theme,
             background: getComputedStyle(document.documentElement).backgroundColor,
@@ -222,7 +235,8 @@ app.whenReady().then(async () => {
               (theme === 'dark' ? 'rgb(32, 42, 40)' : 'rgb(255, 255, 255)'))
             throw Error('PR list did not change theme: ' + JSON.stringify({ size, theme, state }));
           if (['Home', 'Conversations', 'Agents', 'Version Control'].includes(page)) {
-            await pause(80);
+            await window.webContents.executeJavaScript('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+            await pause(240);
             fs.writeFileSync(path.join(output, size + '-' + theme + '-' + page.toLowerCase().replace(' ', '-') + '.png'),
               (await window.webContents.capturePage()).toPNG());
           }

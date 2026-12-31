@@ -3225,3 +3225,28 @@ test('the task editor resets a removed current phase and escapes plan text', asy
   ctx.editTask({ ...task, Status: 'Done', Plan: undefined });
   assert.doesNotMatch(nodes['#fields'].innerHTML, /Last phase|Expected outcome/);
 });
+
+test('Home shows the current worker report, last observed checks and who needs to act', () => {
+  const vm = require('node:vm');
+  const ctx = { URLSearchParams, location: { hash: '' }, localStorage: { getItem: () => null },
+    document: { querySelector: () => ({}), addEventListener() {} }, fetch: () => new Promise(() => {}), setInterval() {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  const stamp = new Date().toISOString();
+  const message = (run, text, tool) => ({ Time: stamp, RunID: run, From: 'Marcus', Text: text, Tool: tool });
+  ctx.sample = { ID: 'o', Agents: [{ID:'m', Name:'Marcus'},{ID:'r', Name:'Rob'}], Questions: [],
+    Tasks: [{ID:'t',Title:'Publish branch'}], Running: {Kind:'work',AgentID:'m',TaskID:'t',RunID:'new'},
+    Queue: [{Kind:'review',AgentID:'r',TaskID:'t'}],
+    Inbox: [message('old','Old <status>'), message('new','Using Bash.',{name:'Bash',detail:'gh pr checks',output:"no checks reported on the 'feature' branch"}),
+      message('new','PR #4 is open. Waiting for CI. <check>'), message('new','Using Bash.',{name:'Bash',detail:'gh api check-runs'})] };
+  const paint = () => vm.runInNewContext('office=sample; homeActivity()',ctx);
+  const active = paint();
+  for (const label of ['Marcus','Publish branch','PR #4 is open','&lt;check&gt;','no checks on the branch','gh api check-runs','No open questions','Waiting for Marcus'])
+    assert.ok(active.includes(label), label);
+  assert.doesNotMatch(active,/Old &lt;status&gt;/);
+  ctx.sample.Questions = [{State:'open', AgentID:'m'}];
+  assert.match(paint(),/Needs You \(1\)/);
+  ctx.sample.Running = null;
+  ctx.sample.Failures = {t:{paused:true}};
+  assert.match(paint(),/Paused after repeated failures/);
+  assert.doesNotMatch(paint(),/PR #4|no checks on the branch/);
+});

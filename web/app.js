@@ -1263,15 +1263,55 @@ function elapsed(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
   return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
 }
-// What the running agent is doing now, read from the last step its turn recorded.
+// Keep the worker's last report visible when a subsequent tool call is still running.
+function homeActivity() {
+  const job = office.Running;
+  const questions = pendingQuestions();
+  const title = job && office.Tasks.find(t => t.ID === job.TaskID)?.Title;
+  const kind = { work: 'Working', review: 'Reviewing', chat: 'Responding', compact: 'Compacting context' };
+  let html = '<div class="home-activity" data-board-scroll="' + esc(office.ID + '/activity') + '">';
+  if (questions.length) html += inboxFilter('needs');
+  else html += '<p>No open questions for you.</p>';
+  if (job) {
+    html += '<h2>' + esc(nameOf(job.AgentID)) + ' · ' + esc(kind[job.Kind] || 'Active') + '</h2>' +
+      (title ? '<p><strong>' + esc(title) + '</strong></p>' : '');
+    const report = job.RunID && office.Inbox.findLast(m => m.RunID === job.RunID &&
+      m.From === nameOf(job.AgentID) && m.Text && !m.QuestionID && !toolOf(m));
+    if (report) html += '<p><b>Last update</b> · ' + esc(report.Text.slice(0, 650)) +
+      (report.Text.length > 650 ? '…' : '') + '</p>';
+    const completed = job.RunID && office.Inbox.findLast(m => m.RunID === job.RunID && m.Tool?.output !== undefined);
+    if (completed && /^no checks reported on the .+ branch\s*$/im.test(completed.Tool.output))
+      html += '<p>GitHub CLI last reported no checks on the branch.</p>';
+    html += workingLine() + '<button type="button" class="outline" data-session="' + esc(job.AgentID) + '">Open ' +
+      esc(nameOf(job.AgentID)) + '’s session</button>';
+  } else html += '<h2>No active turn</h2>';
+  if (office.Queue.length) {
+    const usage = office.DailyUsage?.day === new Date().toISOString().slice(0, 10) ? office.DailyUsage.agents : {};
+    const total = Object.values(usage).reduce((sum, value) => sum + value, 0);
+    html += '<p><b>Queued turns (' + office.Queue.length + ')</b></p><ul>' + office.Queue.map(q => {
+      const task = office.Tasks.find(t => t.ID === q.TaskID);
+      let wait = '';
+      if (office.Failures?.[q.TaskID]?.paused) wait = 'Paused after repeated failures';
+      else if (office.Guardrails?.dailyTokens && total >= office.Guardrails.dailyTokens) wait = 'Office daily token limit reached';
+      else if (office.Guardrails?.agentDailyTokens && usage[q.AgentID] >= office.Guardrails.agentDailyTokens) wait = 'Agent daily token limit reached';
+      else if (job) wait = 'Waiting for ' + nameOf(job.AgentID);
+      return '<li>' + esc(nameOf(q.AgentID)) + ' · ' + esc(task?.Title || kind[q.Kind] || 'Turn') +
+        (wait ? ' · ' + esc(wait) : '') + '</li>';
+    }).join('') + '</ul>';
+  }
+  return html + '</div>';
+}
+// What the host has observed for this turn.
 function workingLine() {
   const job = office.Running, name = nameOf(job.AgentID);
   let last;
-  for (let i = office.Inbox.length - 1; i >= 0 && i > office.Inbox.length - 200; i--)
+  for (let i = office.Inbox.length - 1; i >= 0; i--)
     if (job.RunID && office.Inbox[i].RunID === job.RunID) { last = office.Inbox[i]; break; }
   const tool = last && toolOf(last);
   const step = job.Kind === 'compact' ? 'is compacting its context'
-    : !tool || tool.name === 'Thinking' || tool.output !== undefined ? 'is thinking'
+    : !tool ? 'has an active turn'
+    : tool.name === 'Thinking' ? 'is thinking'
+    : tool.output !== undefined ? 'last used ' + tool.name + (tool.failed ? ' (failed)' : ' (finished)')
     : tool.detail ? 'is running ' + commandLine(tool.detail).slice(0, 120)
     : 'is using ' + tool.name;
   return '<div class="waiting-turn" role="status"><i></i><strong>' + esc(name) + '</strong> ' + esc(step) +
@@ -1625,7 +1665,7 @@ function render() {
       (e) => e.To === 'You' && e.AgentIDs?.includes(office.Lead),
     );
     html =
-      '<div class="home-panes"><div class="floor" id="home-floor"><div class="floorhead"><span class="avatar">⌗</span><strong class="floor-name">' + esc(office.Name) + '</strong><span class="micro">PLAN VIEW</span></div><div class="surface" aria-label="Empty office simulation"><div class="bounds"><i></i><i></i><i></i><i></i></div></div><div class="floorfoot"><span class="micro">' +
+      '<div class="home-panes"><div class="floor" id="home-floor"><div class="floorhead"><span class="avatar">⌗</span><strong class="floor-name">' + esc(office.Name) + '</strong><span class="micro">OFFICE ACTIVITY</span></div>' + homeActivity() + '<div class="floorfoot"><span class="micro">' +
       office.Agents.length +
       ' AGENT' +
       (office.Agents.length === 1 ? '' : 'S') +
