@@ -2858,3 +2858,70 @@ test('a specialist hired by an orchestrator model does not run on that model', a
     assert.equal(o.Agents[1].Model, expected);
   }
 });
+
+test('a hire is dropped unless its dispatch passes every task check', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-hire-checks-'));
+  const host = makeOffices(dir, dir, async () => '{"Reply":"ok"}');
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  host.stop();
+  const o = host.list[0], lead = o.Agents[0];
+  const job = { Kind: 'review', AgentID: lead.ID, Brief: 'x', TaskID: '', Depth: 0 };
+  const decide = value => host.decide(o, lead, { ...job }, JSON.stringify({ Hire: { Name: 'Rae' }, ...value }));
+  const task = { Title: 'Review', Brief: 'Review it', Assignee: 'Rae', Status: 'To-Do' };
+  // Not dispatched: the task is kept, without a new agent.
+  assert.equal(decide({ Task: { ...task }, Dispatch: false }), true);
+  assert.equal(o.Agents.length, 1);
+  assert.equal(o.Tasks[0].Assignee, '');
+  // A blocking question makes reassigning the task fail.
+  o.Questions.push({ ID: 'q', TaskID: o.Tasks[0].ID, blocking: true, State: 'open', items: [] });
+  assert.throws(() => decide({ Task: { ...task, ID: o.Tasks[0].ID }, Dispatch: true }), /outstanding question/);
+  assert.equal(o.Agents.length, 1);
+  assert.ok(!o.Inbox.some(m => /^Added /.test(m.Text)));
+  // A task that is not an object asks for a correction.
+  assert.equal(decide({ Task: 'Review it', Dispatch: true }), false);
+  assert.equal(o.Agents.length, 1);
+  assert.match(o.Queue[0].Correction, /Dispatch needs a task/);
+});
+
+test('malformed Antigravity output fails only its own turn', async (t) => {
+  const { antigravityTurn } = require('../dist/antigravity');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-agy-bad-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mock = path.join(dir, 'agy-mock.js');
+  const turn = (lines) => {
+    fs.writeFileSync(mock, 'process.stdin.resume(); process.stdin.on("end", () => console.log(' +
+      JSON.stringify(lines.join('\n')) + '));');
+    return antigravityTurn('Ada', process.execPath, [mock], dir, 'go', false, undefined,
+      new AbortController().signal, { usage() {}, activity() {} });
+  };
+  for (const line of ['null', '7', '"text"'])
+    await assert.rejects(turn([line]), /malformed output/);
+  // A wrongly shaped list in the result is ignored.
+  await assert.rejects(turn([JSON.stringify({ event: 'result',
+    result: { status: 'SUCCESS', response: '', denied_actions: 'command' } })]), /no final response/);
+});
+
+test('the agent editor keeps a role that has no template', () => {
+  const vm = require('node:vm');
+  const ctx = { URLSearchParams, location: { hash: '' }, localStorage: { getItem: () => null },
+    document: { querySelector: () => ({}), addEventListener() {} },
+    fetch: () => new Promise(() => {}), setInterval() {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  const values = role => Array.from(ctx.roleOptions(role), ([value]) => value);
+  assert.equal(values('Tester').at(-1), 'Tester');
+  assert.equal(values('Software Engineer').filter(v => v === 'Software Engineer').length, 1);
+  assert.ok(!values('').includes(undefined));
+});
+
+test('the compaction preview skips sessions that cannot be compacted', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-preview-'));
+  const host = makeOffices(dir, dir, async () => '{"Reply":"ok"}');
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  host.stop();
+  const o = host.list[0], lead = o.Agents[0];
+  const rule = o.Automations.find(r => r.When === 'context');
+  o.Sessions = { [lead.ID + '/office']: { scope: 's', id: 'i', usage: '90,000 / 100,000 tokens' } };
+  assert.match(host.preview(o.ID, rule).message, /Would compact/);
+  lead.Engine = 'Antigravity';
+  assert.match(host.preview(o.ID, rule).message, /No eligible session/);
+});

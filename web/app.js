@@ -1941,6 +1941,11 @@ function editTask(t = { Status: 'To-Do' }) {
     };
   }
 }
+function roleOptions(role) {
+  const names = Object.keys(roleTemplates);
+  if (role && !names.includes(role)) names.push(role);
+  return [['', 'Custom role'], ...names.map((name) => [name, name])];
+}
 const roleTemplates = {
   'Software Engineer': {
     description:
@@ -2033,7 +2038,7 @@ async function editAgent(a = { Effort: 'medium' }, target = office) {
       '<div class="agent-fields">' + avatarPicker(a.Avatar, target.Agents) +
       field('Name', 'Name', a.Name, true) +
       (lead ? field('Role', 'Role title', a.Role ?? 'Orchestrator') :
-        select('Role', 'Role template', [['', 'Custom role'], ...Object.keys(roleTemplates).map(k => [k,k])], a.Role || '')) +
+        select('Role', 'Role template', roleOptions(a.Role), a.Role || '')) +
       area('Description', 'Role description', a.Description) +
       area('Goals', 'Goals', a.Goals) +
       '<div>' + select(
