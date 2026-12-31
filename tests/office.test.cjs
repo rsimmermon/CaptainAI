@@ -3546,3 +3546,26 @@ test('stop ends a turn even when a background program holds its output open', as
     }
   }
 });
+
+test('only the operator can restart a stopped task', async (t) => {
+  const { host, o, start } = stoppable(t);
+  await start();
+  host.change({ Action: 'stop', OfficeID: o.ID, RunID: o.Running.RunID });
+  await waitFor(() => !o.Running, 'the stop');
+  const card = o.Tasks[0], lead = o.Agents[0];
+  const again = () => JSON.stringify({ Dispatch: true, Task: { ...card, Status: 'To-Do' } });
+  const automatic = { Kind: 'review', AgentID: lead.ID, Brief: 'x', TaskID: card.ID, Depth: 0 };
+  // Moving the card without dispatching it does not lift the stop.
+  host.decide(o, lead, automatic, JSON.stringify({ Task: { ...card, Status: 'To-Do' } }));
+  assert.equal(o.Tasks[0].Stopped, true);
+  assert.equal(host.decide(o, lead, automatic, again()), false);
+  assert.match(o.Queue[0].Correction, /operator stopped this task/);
+  o.Queue.length = 0;
+  assert.equal(host.decide(o, lead, { ...automatic, Operator: true }, again()), true);
+  host.schedule();
+  await waitFor(() => o.Running?.Kind === 'work', 'the restarted worker');
+  // A message from the operator is marked as theirs, so the review it starts may dispatch again.
+  host.change({ Action: 'message', OfficeID: o.ID, Text: 'Carry on' });
+  assert.equal(o.Queue.at(-1).Operator, true);
+  assert.equal(o.Tasks[0].Stopped, undefined);
+});

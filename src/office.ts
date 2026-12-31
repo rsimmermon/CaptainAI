@@ -126,6 +126,8 @@ interface Job {
   Resumed?: number;
   // Saved before the turn is aborted, so a restart cannot resume it.
   Stopped?: boolean;
+  // Set when the operator asked for this review, so it may restart a stopped task.
+  Operator?: boolean;
   DeliveryIDs?: string[];
   Attachments?: Attachment[];
   MessageID?: string;
@@ -394,6 +396,7 @@ function enqueueAnswers(o: Office, q: OfficeQuestion) {
       : first.Source.Kind;
   o.Queue.push({
     ...first.Source,
+    Operator: waiting.some((v) => v.Answer?.author === 'operator') || undefined,
     Kind: resume,
     MessageID: undefined,
     RunID: undefined,
@@ -527,7 +530,7 @@ function saveTask(o: Office, input: Task): Task {
       throw Error('Resolve the outstanding question or cancel the task first.');
     if (task.Status === 'Blocked') task.BlockedSince = o.Tasks[index].BlockedSince;
     task.AutomationNotice = o.Tasks[index].AutomationNotice;
-    if (o.Tasks[index].Stopped && task.Status === 'Needs-Input') task.Stopped = true;
+    if (o.Tasks[index].Stopped && task.Status !== 'Done') task.Stopped = true;
     if (o.Tasks[index].Verification) task.Verification = o.Tasks[index].Verification;
     o.Tasks[index] = task;
   } else o.Tasks.push(task);
@@ -1488,6 +1491,7 @@ export class Offices {
         o.Queue.push({
           Attachments: attachments,
           Kind: 'review',
+          Operator: true,
           ...(agent.ID === o.Lead ? {} : { RequestedAgentID: agent.ID }),
           MessageID: randomUUID(),
           AgentID: o.Lead,
@@ -1514,7 +1518,10 @@ export class Offices {
         const t = saveTask(o, c.Task);
         event(o, 'You', lead.Name, boardText(t), t.ID);
         logPlanChanges(o, 'You', lead.Name, t, prior?.Plan);
+        // Moving a stopped card is the operator taking it up again.
+        if (t.Status !== prior?.Status) delete t.Stopped;
         const job = review(o, 'Review this task update.', t.ID);
+        if (job) job.Operator = true;
         if (t.Status === 'Done')
           this.fire(o, { when: 'done', agent: t.Assignee, task: t }, job);
         break;
@@ -1668,8 +1675,10 @@ export class Offices {
     event(o, 'Host', 'You', 'You stopped ' + name + '’s turn' + (card ? ' on “' + card.Title + '”' : '') +
       '. It will not restart by itself. Files it already changed stay changed.', j.TaskID, [j.AgentID, o.Lead]);
     // The answer that turn was using is spent, so leave something to reply to.
-    if (unfinished && deliveries.length)
+    if (unfinished && deliveries.length) {
+      unfinished.Status = 'Needs-Input';
       requestTaskInput(o, unfinished, false, 'The stopped turn was using your earlier answer.', j);
+    }
   }
   private schedule() {
     setImmediate(() => {
@@ -1707,6 +1716,7 @@ export class Offices {
     if (
       deliveries.some((q) => q.blocking) &&
       task?.Status === 'Needs-Input' &&
+      !task.Stopped &&
       (j.Kind !== 'work' || task.Assignee === a.ID)
     )
       task.Status = 'In-Progress';
@@ -2235,6 +2245,8 @@ export class Offices {
       issue = 'Dispatch must be a boolean.';
     else if (decision.Dispatch && (!proposed || !roster.some((v) => v.ID === proposed.Assignee)))
       issue = 'Dispatch needs a task with the complete assignee ID copied from the current roster.';
+    else if (decision.Dispatch && !j.Operator && o.Tasks.some((v) => v.ID === proposed.ID && v.Stopped))
+      issue = 'The operator stopped this task. Reply without Dispatch and leave it until they ask for it.';
     else if (
       proposed &&
       (typeof proposed.Title !== 'string' ||
