@@ -1,5 +1,6 @@
 import { contextTrigger, seedOfficeRules, makeRule, nextTime, record, skipReason, type Rule, type Signal } from './automations';
 import { engineEnv, launcher, localExecutable } from './catalog';
+import { endProcess, stoppedByOperator } from './processes';
 import { execFile, spawn } from 'node:child_process';
 import { defaultGuardrails, guardrails, refUpdates, type Guardrails } from './guardrails';
 import { agentWorktree } from './worktree';
@@ -592,6 +593,8 @@ export class Offices {
   private timer: NodeJS.Timeout;
   private stopped = false;
   private controller = new AbortController();
+  // The running turn of each office, so one can be stopped on its own.
+  private turns = new Map<string, AbortController>();
   private receives = new Map<string, (allow: boolean) => void>();
   private notified = new Map<string, Set<string>>();
   // Conversation history lives beside offices.json in one append-only file per office.
@@ -1136,7 +1139,7 @@ export class Offices {
     return true;
   }
   // Runs the office verify command without a shell, keeping the end of its output.
-  private verify(command: string, args: string[], cwd: string) {
+  private verify(command: string, args: string[], cwd: string, signal: AbortSignal) {
     return new Promise<{ ok: boolean; summary: string }>((done) => {
       let tail = '', settled = false;
       const finish = (ok: boolean, line: string) => {
@@ -1145,8 +1148,11 @@ export class Offices {
         clearTimeout(timer);
         done({ ok, summary: line + (tail.trim() ? '\n' + tail.trim() : '') });
       };
-      const child = spawn(command, args, { cwd, env: engineEnv(command), stdio: ['ignore', 'pipe', 'pipe'],
-        signal: this.controller.signal });
+      const child = spawn(command, args, { cwd, env: engineEnv(command), stdio: ['ignore', 'pipe', 'pipe'] });
+      const abort = () => endProcess(child, signal);
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+      child.once('close', () => signal.removeEventListener('abort', abort));
       const timer = setTimeout(() => { child.kill(); finish(false, 'Stopped after ten minutes.'); }, 600000);
       timer.unref();
       for (const stream of [child.stdout, child.stderr])
@@ -1310,6 +1316,13 @@ export class Offices {
     const o = this.list.find((o) => o.ID === c.OfficeID);
     if (!o) throw Error('Office no longer exists.');
     if (c.Action === 'steer') return this.steer(o, c);
+    // Checked against the run, since the office revision moves while a turn is active.
+    if (c.Action === 'stop') {
+      const turn = this.turns.get(o.ID);
+      if (!turn || o.Running?.RunID !== c.RunID) throw Error('That turn has already ended.');
+      turn.abort(stoppedByOperator);
+      return;
+    }
     if (!['message', 'withdraw', 'answer'].includes(c.Action) && o.Revision !== c.Revision)
       throw Error('The office changed. Reopen this form to apply your edit.');
     if (c.Action === 'deleteOffice') {
@@ -1436,7 +1449,7 @@ export class Offices {
         const task = o.Tasks.find((t) => t.ID === c.ID);
         if (!task) throw Error('Unknown task.');
         if (task.Status === 'Done') throw Error('Completed tasks are read-only.');
-        if (o.Running?.TaskID === task.ID) throw Error('Wait for the active turn to finish.');
+        if (o.Running?.TaskID === task.ID) throw Error('Stop the active turn or wait for it to finish.');
         for (const j of o.Queue.filter((j) => j.TaskID === task.ID))
           this.finishAutomation(o, j, 'Task cancelled');
         o.Queue = o.Queue.filter((j) => j.TaskID !== task.ID);
@@ -1699,6 +1712,9 @@ export class Offices {
     const lane = a.ID + (j.Kind === 'work' ? '/work' : '/office');
     const origin = j.RuleIDs ?? [];
     const roleBrief = JSON.stringify({ role: a.Role, description: a.Description, goals: a.Goals });
+    const turn = new AbortController();
+    this.turns.set(o.ID, turn);
+    const abort = AbortSignal.any([this.controller.signal, turn.signal]);
     try {
       if (j.Kind === 'work' && limits.native === 'files' && a.Engine !== 'Claude')
         throw Error('This assignment requires a Claude worker under the office’s restricted file policy.');
@@ -1890,15 +1906,17 @@ export class Offices {
             cwd,
             flight.thread,
             flight.turn,
-            this.controller.signal,
+            abort,
           ).catch(() => undefined);
         if (this.stopped) return;
+        abort.throwIfAborted();
         if (!reply) {
           parkInterrupted(o, j);
           this.finishAutomation(o, j, 'Review interrupted');
           return;
         }
       }
+      abort.throwIfAborted();
       if (reply === undefined) {
         o.Flight!.board = startingBoard;
         o.Flight!.sent = true;
@@ -1919,9 +1937,9 @@ export class Offices {
             a.Context = usage;
             if (sessions[lane]) sessions[lane].usage = usage;
           },
-          this.controller.signal,
+          abort,
           (message, tool) => {
-            if (this.stopped || j.Kind === 'review') return;
+            if (this.stopped || abort.aborted || j.Kind === 'review') return;
             if (tool?.id && tool.output !== undefined && !tool.name) {
               // A finished call: its output joins the line that announced it.
               const call = o.Inbox.slice(-400).reverse().find((m) => m.RunID === j.RunID && m.Tool?.id === tool.id);
@@ -1941,6 +1959,7 @@ export class Offices {
           session,
         );
         if (this.stopped) return;
+        abort.throwIfAborted();
         if (sessions[lane] && j.Kind === 'review' && !triage) sessions[lane].cursor = cursor;
       }
       // The reply and cursor reach disk before board changes or another dispatch.
@@ -2034,8 +2053,9 @@ export class Offices {
           // not only what the worker says it did.
           const shown = [policy.verifyCommand, ...(policy.verifyArgs ?? [])].join(' ');
           const [check, changes] = await Promise.all([
-            this.verify(policy.verifyCommand, policy.verifyArgs ?? [], cwd), workspaceSummary(cwd)]);
+            this.verify(policy.verifyCommand, policy.verifyArgs ?? [], cwd, abort), workspaceSummary(cwd)]);
           if (this.stopped) return;
+          abort.throwIfAborted();
           const checked = o.Tasks.find((t) => t.ID === j.TaskID);
           if (checked) checked.Verification = { ok: check.ok, at: new Date().toISOString(), summary: check.summary };
           event(o, 'Host', leadName, (check.ok
@@ -2076,6 +2096,17 @@ export class Offices {
       for (const q of deliveries) q.Delivery = 'delivered';
     } catch (err) {
       if (this.stopped) return;
+      if (turn.signal.aborted) {
+        followup = undefined;
+        this.finishAutomation(o, j, 'Stopped');
+        if (triage) triage.State = 'open';
+        for (const q of deliveries) q.Delivery = 'cancelled';
+        const card = o.Tasks.find((t) => t.ID === j.TaskID);
+        if (card?.Status === 'In-Progress') card.Status = 'Needs-Input';
+        event(o, 'Host', 'You', 'You stopped ' + a.Name + '’s turn' + (card ? ' on “' + card.Title + '”' : '') +
+          '. It will not restart by itself. Files it already changed stay changed.', j.TaskID, [a.ID, o.Lead]);
+        return;
+      }
       this.finishAutomation(o, j, 'Review failed');
       signal.when = 'failure';
       signal.detail = err instanceof Error ? err.message : String(err);
@@ -2112,12 +2143,15 @@ export class Offices {
         );
     } finally {
       if (this.stopped) return;
+      this.turns.delete(o.ID);
       delete o.Flight;
       if (followup) followup.RuleIDs = [...new Set([...origin, ...(followup.RuleIDs ?? [])])];
-      if (!this.stopped)
+      // A stopped turn sets off no automations.
+      if (!turn.signal.aborted) {
         this.fire(o, { ...signal, task: o.Tasks.find((t) => t.ID === j.TaskID) }, followup, origin);
-      for (const rule of o.Automations)
-        if (rule.Enabled && rule.When === 'context') this.queueCompact(o, rule, lane, 'turn', Date.now());
+        for (const rule of o.Automations)
+          if (rule.Enabled && rule.When === 'context') this.queueCompact(o, rule, lane, 'turn', Date.now());
+      }
       a.LastTurnEndedAt = Date.now();
       o.Running = null;
       this.save(o);

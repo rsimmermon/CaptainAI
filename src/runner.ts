@@ -8,6 +8,7 @@ import { launcher, localExecutable, codexServerCommand, engineEnv } from './cata
 import { codexContext } from './context';
 
 import { claudeTurn, claudeLaunchArgs } from './claude-session';
+import { endProcess } from './processes';
 import { antigravityArgs, antigravityLaunchArgs, antigravityTurn } from './antigravity';
 import { toolUse, type SessionTurn, type ToolUse } from './sessions';
 import { compactCodex, codexTurn, runningAgents } from './codex-server';
@@ -185,14 +186,20 @@ const runTurn: Runner = (
       );
       return;
     }
+    signal.throwIfAborted();
     const child = spawn(executable, args, {
       cwd: root,
       env: agent.Engine === 'Custom' ? process.env : engineEnv(executable),
       windowsHide: true,
       stdio: 'pipe',
       shell: false,
-      signal,
     });
+    let failure = '';
+    const abort = () => {
+      failure ||= 'The turn was stopped.';
+      endProcess(child, signal);
+    };
+    signal.addEventListener('abort', abort, { once: true });
     const pid = child.pid;
     if (pid !== undefined) {
       runningAgents.set(pid, agent.Name + ' · ' + agent.Engine);
@@ -211,7 +218,6 @@ const runTurn: Runner = (
     let reply = '',
       raw = '',
       stderr = '',
-      failure = '',
       tokens = 0,
       model = '';
     const lines = createInterface({ input: child.stdout });
@@ -219,6 +225,7 @@ const runTurn: Runner = (
       stderr = (stderr + chunk).slice(-4000);
     });
     child.on('error', (err) => {
+      signal.removeEventListener('abort', abort);
       clearInterval(monitor);
       clearTimeout(timeout);
       reject(err);
@@ -288,6 +295,7 @@ const runTurn: Runner = (
       }
     });
     child.on('close', (code) => {
+      signal.removeEventListener('abort', abort);
       clearTimeout(timeout);
       clearInterval(monitor);
       sample();

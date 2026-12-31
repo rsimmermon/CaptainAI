@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import { engineEnv } from './catalog';
 import { runningAgents } from './codex-server';
+import { endProcess } from './processes';
 import { toolResult, toolUse, type SessionTurn, type ToolUse } from './sessions';
 import type { Attachment } from './attachments';
 
@@ -65,7 +66,6 @@ export function antigravityTurn(
       windowsHide: true,
       stdio: 'pipe',
       shell: false,
-      signal,
     });
     const pid = child.pid;
     if (pid !== undefined) runningAgents.set(pid, name + ' · Antigravity');
@@ -80,10 +80,16 @@ export function antigravityTurn(
       failure ||= reason;
       child.kill();
     }
+    const abort = () => {
+      failure ||= 'Antigravity turn was stopped.';
+      endProcess(child, signal);
+    };
+    signal.addEventListener('abort', abort, { once: true });
     child.stderr.on('data', (chunk) => {
       stderr = (stderr + chunk).slice(-4000);
     });
     child.on('error', (error) => {
+      signal.removeEventListener('abort', abort);
       clearTimeout(timeout);
       reject(error);
     });
@@ -140,6 +146,7 @@ export function antigravityTurn(
       }
     });
     child.on('close', (code) => {
+      signal.removeEventListener('abort', abort);
       clearTimeout(timeout);
       if (pid !== undefined) runningAgents.delete(pid);
       const error = failure || result?.error || '';

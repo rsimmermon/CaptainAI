@@ -1147,6 +1147,11 @@ function composer() {
     '<button type="button" data-mode="steer" aria-pressed="' + Boolean(steerRun) + '" title="' +
     (available ? 'Guide the active turn' : 'Steer requires an active Codex turn in this chat') + '"' +
     (!available || locked ? ' disabled' : '') + '>Steer</button></div>';
+  const running = office.Running;
+  const stop = running && running.Kind !== 'compact'
+    ? '<button type="button" class="stop-turn" data-stop="' + esc(running.RunID) +
+      '" title="End this turn and the commands it started">Stop ' + esc(nameOf(running.AgentID)) + '</button>'
+    : '';
   const composerLabel = steerRun ? 'Guide the active turn' :
     a.ID === office.Lead
       ? 'Message ' + a.Name
@@ -1171,7 +1176,7 @@ function composer() {
     queueList(a, page === 'Conversations') +
     '<div class="compose-target">' +
     targets +
-    badge(a) + mode +
+    badge(a) + stop + mode +
     '</div><div class="draft-files">' +
     draftChips(key) +
     '</div><div class="session-input"><button id="attach" type="button" title="Attach files or images" aria-label="Attach files or images">' +
@@ -1785,6 +1790,9 @@ function render() {
       '</div><p class="roster-empty" hidden>No matching agents</p></section>';
   }
   document.body.classList.toggle('home-open', page === 'Home');
+  document.body.classList.toggle('agent-open', page === 'Session');
+  for (const profile of document.querySelectorAll('[data-profile]'))
+    profile.ontoggle = () => openProfiles[profile.open ? 'add' : 'delete'](profile.dataset.profile);
   $('#content').innerHTML = '<div class="wrap">' + html + '</div>';
   if (page === 'Version Control') mountPullRequests($('#pull-requests'), office);
   const openById = new Map(pendingQuestions().map((q) => [q.ID, q]));
@@ -1853,6 +1861,12 @@ function render() {
       oid = office.ID,
       key = oid + '/' + a.ID,
       input = $('#message');
+    const stop = $('.stop-turn');
+    if (stop)
+      stop.onclick = () => {
+        stop.disabled = true;
+        change({ Action: 'stop', RunID: stop.dataset.stop }).catch((error) => toast(error.message));
+      };
     for (const button of document.querySelectorAll('[data-mode]')) {
       button.onclick = () => {
         if (button.dataset.mode === 'steer') steeringDrafts.set(key, office.SteerRunID);
@@ -2099,19 +2113,21 @@ const roleTemplates = {
       'Map the primary flow and its empty, loading, and error states.\nSpecify accessible interactions and responsive layouts.\nDeliver a prototype or annotated handoff and explain design decisions to the orchestrator.',
   },
 };
+// Kept across renders, so a live update does not close what the operator opened.
+const openProfiles = new Set();
 function agentProfile(a) {
   return (
-    '<div class="agent-profile">' +
+    '<details class="agent-profile" data-profile="' + esc(a.ID) + '"' + (openProfiles.has(a.ID) ? ' open' : '') + '>' +
+    '<summary>' + esc(a.Role || 'Role and goals') + '</summary><div class="agent-profile-body">' +
     '<div><b>Workspace</b><p>' +
     (a.Workspace === 'worktree'
       ? 'Dedicated Git worktree' +
         (a.WorkPath ? ' · ' + esc(a.WorkPath) : ' · will be set up on next run')
       : 'Shared office folder') +
     '</p></div>' +
-    (a.Role ? '<strong>' + esc(a.Role) + '</strong>' : '') +
     (a.Description ? '<div><b>Description</b><p>' + esc(a.Description) + '</p></div>' : '') +
     (a.Goals ? '<div><b>Goals</b><p>' + esc(a.Goals) + '</p></div>' : '') +
-    '</div>'
+    '</div></details>'
   );
 }
 const portraitLabels = [

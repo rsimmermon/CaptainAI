@@ -46,6 +46,8 @@ The first orchestrator review receives the office snapshot. Subsequent reviews o
 
 Codex and Claude keep their processes available between turns. The orchestrator stays ready after first use. Specialists sleep after 20 idle minutes by default. Set the host environment variable `CAPTAIN_AGENT_IDLE_MINUTES` to a number from 0 to 1440 to change that interval (0 releases a specialist immediately after a turn). Sleeping agents resume by their own provider session ID. Each office, agent, workspace, and read-only or working role has its own conversation scope. Changing an agent’s engine, model or workspace starts a fresh scope. Custom executables continue using the configured arguments and receive the last recorded update for the same task when available.
 
+While an agent is working, **Stop** beside the message box ends that turn and, for every engine, the commands it started. Other offices keep running and queued work continues. A task in progress moves to Needs-Input, the stopped turn does not restart or trigger automations, and files already changed stay changed. Compaction cannot be stopped this way.
+
 ## Configure an engine
 
 Sign in to Claude Code, Codex or the Antigravity CLI (`agy`) on the host and make the CLI available to the desktop process. Sign-in happens in a terminal (for Claude Code, `claude auth login`), not by sending `/login` from CaptainAI. Use model names and effort settings supported by your installed CLI. A blank model or effort uses the CLI default. Claude uses its configured noninteractive permissions. Codex workers use its workspace-write sandbox. Agent processes inherit the host account's environment.
