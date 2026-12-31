@@ -28,7 +28,7 @@ async function verify(win) {
       wc.sendInputEvent({ type, keyCode: key, modifiers: ['control'] });
   };
   await run('change(' + JSON.stringify({ Action: 'office', Name: 'Clipboard test', Root: tmp,
-    Lead: { Name: 'Lead', Engine: 'Codex' } }) + ')');
+    Lead: { Name: 'Lead', Engine: 'Custom', Command: process.execPath } }) + ')');
   await until(() => run("Boolean(document.querySelector('#message'))"));
   win.focus();
   wc.focus();
@@ -65,7 +65,8 @@ app.once('browser-window-created', (_event, win) => {
       .then(() => {
         clearTimeout(timeout);
         console.log('Native prompt copy, output copy, text paste and image paste passed');
-        app.quit();
+        // app.quit() would wait on the quit prompt, which nobody can answer in CI.
+        app.exit(0);
       })
       .catch((error) => {
         console.error(error);
