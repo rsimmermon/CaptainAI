@@ -2767,3 +2767,24 @@ test('an office accepts Antigravity agents and keeps their workers out of Ask mo
   assert.throws(() => set('ask'), /Antigravity workers/);
   set('block');
 });
+
+test('the orchestrator adds a specialist and hands the work to it', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-hire-'));
+  const prompts = [], workers = [];
+  const host = makeOffices(dir, dir, async (agent, cwd, prompt, worker) => {
+    if (worker) { workers.push(agent.Name); return 'Tests pass.'; }
+    prompts.push(prompt);
+    return prompts.length === 1
+      ? JSON.stringify({ Reply: 'Hiring.', Hire: { Name: 'Tess', Role: 'Tester' },
+          Task: { Title: 'Run tests', Brief: 'Run them', Assignee: 'Tess' }, Dispatch: true })
+      : '{"Reply":"Reviewed."}';
+  });
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const o = host.list[0];
+  host.change({ Action: 'message', OfficeID: o.ID, Text: 'Run the tests' });
+  for (let n = 0; n < 200 && (o.Running || o.Queue.length); n++) await new Promise(r => setTimeout(r, 5));
+  assert.match(prompts[0], /add one: return Hire/);
+  assert.deepEqual(o.Agents.slice(1).map(a => [a.Name, a.Role, a.Engine]), [['Tess', 'Tester', 'Codex']]);
+  assert.deepEqual(workers, ['Tess']);
+  assert.equal(o.Tasks[0].Assignee, o.Agents[1].ID);
+});
