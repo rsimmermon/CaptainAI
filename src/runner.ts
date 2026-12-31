@@ -8,6 +8,7 @@ import { launcher, localExecutable, codexServerCommand, engineEnv } from './cata
 import { codexContext } from './context';
 
 import { claudeTurn, claudeLaunchArgs } from './claude-session';
+import { antigravityArgs, antigravityLaunchArgs, antigravityTurn } from './antigravity';
 import { toolUse, type SessionTurn, type ToolUse } from './sessions';
 import { compactCodex, codexTurn, runningAgents } from './codex-server';
 export { runningAgents } from './codex-server';
@@ -64,6 +65,9 @@ export function commandFor(
           '--tools', 'Read,Glob,Grep,Edit,Write');
       }
     }
+  } else if (a.Engine === 'Antigravity') {
+    executable = 'agy';
+    args = antigravityArgs(a, worker, native, files);
   } else if (a.Engine === 'Codex') {
     executable = 'codex';
     args = [
@@ -94,7 +98,8 @@ export function commandFor(
 
 export function launchPreview(agent: LaunchSettings, cwd: string, worker: boolean, sessionID?: string, native?: SessionTurn['native']) {
   const cmd = commandFor(agent, cwd, '{prompt}', worker, [], true, native);
-  const args = agent.Engine === 'Claude' ? claudeLaunchArgs(cmd.args, sessionID) : cmd.args;
+  const args = agent.Engine === 'Claude' ? claudeLaunchArgs(cmd.args, sessionID)
+    : agent.Engine === 'Antigravity' ? antigravityLaunchArgs(cmd.args, sessionID) : cmd.args;
   const windows = process.platform === 'win32';
   function quote(value: string) {
     if (/^[a-zA-Z0-9_./:\\=-]+$/.test(value)) return value;
@@ -125,6 +130,16 @@ export const runAgent: Runner = (
       return;
     }
     const { executable, args } = commandFor(agent, root, prompt, worker, files, Boolean(session), session?.native);
+
+    if (agent.Engine === 'Antigravity') {
+      resolve(
+        antigravityTurn(agent.Name, executable, args, root, prompt, worker, session, signal, {
+          usage: onUsage,
+          activity,
+        }),
+      );
+      return;
+    }
 
     const images = files.filter((f) => f.image);
     const input =

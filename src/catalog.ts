@@ -1,10 +1,10 @@
 import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
-type Engine = 'Codex' | 'Claude';
+type Engine = 'Codex' | 'Claude' | 'Antigravity';
 interface Launcher {
   executable: string;
   args: string[];
@@ -22,6 +22,8 @@ function folders() {
         ...(process.env.PATH || '').split(delimiter),
         join(homedir(), '.local', 'bin'),
         join(homedir(), '.bun', 'bin'),
+        // The Antigravity installer's folder on Windows. Elsewhere it uses ~/.local/bin.
+        ...(windows ? [join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'agy', 'bin')] : []),
         ...(process.platform === 'darwin' ? ['/opt/homebrew/bin', '/usr/local/bin'] : []),
       ]
         .map((v) => v.replace(/^"|"$/g, ''))
@@ -86,10 +88,11 @@ export function engineEnv(executable: string) {
 }
 
 export function launcher(engine: Engine): Launcher | undefined {
-  const name = engine.toLowerCase();
+  const name = engine === 'Antigravity' ? 'agy' : engine.toLowerCase();
   const binary = localExecutable(name) ?? (windows ? undefined : nvmExecutable(name));
   if (binary) return { executable: binary, args: [] };
-  if (windows) {
+  // Antigravity ships as a native program, with no npm package to fall back on.
+  if (windows && engine !== 'Antigravity') {
     const node = localExecutable('node');
     if (!node) return;
     const entry =
@@ -147,6 +150,18 @@ function localCatalog(engine: Engine): Model[] {
   } catch {
     return [];
   }
+}
+function antigravityModels(cmd: Launcher): Promise<Model[]> {
+  return new Promise((resolveModels) => {
+    execFile(cmd.executable, [...cmd.args, 'models'],
+      { cwd: homedir(), env: engineEnv(cmd.executable), windowsHide: true, timeout: 10000 },
+      (error, stdout) => resolveModels(error ? [] : models(
+        // Each model is one line: its ID, a tab, then its name.
+        stdout.split(/\r?\n/).filter((line) => line.includes('\t')).map((line) => {
+          const [id, label] = line.split('\t');
+          return { id: id.trim(), label: label.trim() };
+        }), 'id', 'label')));
+  });
 }
 function probe(engine: Engine, cmd: Launcher): Promise<Model[] | undefined> {
   return new Promise((resolveProbe) => {
@@ -225,9 +240,10 @@ function probe(engine: Engine, cmd: Launcher): Promise<Model[] | undefined> {
 }
 export async function discoverEngines() {
   const results = await Promise.all(
-    (['Codex', 'Claude'] as const).map(async (engine) => {
+    (['Codex', 'Claude', 'Antigravity'] as const).map(async (engine) => {
       const cmd = launcher(engine);
       if (!cmd) return;
+      if (engine === 'Antigravity') return { engine, models: await antigravityModels(cmd) };
       const live = await probe(engine, cmd).catch(() => undefined);
       return { engine, models: live ?? localCatalog(engine) };
     }),

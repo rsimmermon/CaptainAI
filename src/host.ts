@@ -153,7 +153,7 @@ export async function startHost(options: HostOptions, runner?: Runner) {
         if (path === '/api/launch-preview' && req.method === 'POST') {
           const v = await body(req);
           const office = offices.list.find(o => o.ID === v.OfficeID);
-          if (!office || !['Codex', 'Claude', 'Custom'].includes(v.Engine)) throw Error('Choose an office and engine.');
+          if (!office || !['Codex', 'Claude', 'Antigravity', 'Custom'].includes(v.Engine)) throw Error('Choose an office and engine.');
           const saved = office.Agents.find(a => a.ID === v.ID);
           const agent = { ...saved, Engine:v.Engine, Workspace:v.Workspace, Model:String(v.Model || ''),
             Effort:String(v.Effort || ''), Command:v.Engine === 'Custom' ? String(v.Command || '') : '',
