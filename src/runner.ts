@@ -109,7 +109,21 @@ export function launchPreview(agent: LaunchSettings, cwd: string, worker: boolea
   return (windows && executable.startsWith("'") ? '& ' : '') + [executable, ...args.map(quote)].join(' ');
 }
 
-export const runAgent: Runner = (
+// Claude's own advice is to run /login, which only works inside its terminal app.
+export function signInError(error: unknown, cli = launcher('Claude'), platform = process.platform) {
+  if (!(error instanceof Error) || !/not logged in|please run \/login/i.test(error.message)) return error;
+  const words = cli ? [cli.executable, ...cli.args] : ['claude'];
+  const command = (platform === 'win32' ? '& ' : '') + words.map((word) => '"' + word + '"').join(' ');
+  return Error('Claude Code is not signed in on the office host. In a terminal on that computer, run ' +
+    command + ' auth login and then send your message again. Typing /login here does not sign in.');
+}
+
+export const runAgent: Runner = (agent, ...rest) =>
+  runTurn(agent, ...rest).catch((error) => {
+    throw agent.Engine === 'Claude' ? signInError(error) : error;
+  });
+
+const runTurn: Runner = (
   agent,
   root,
   prompt,

@@ -3324,3 +3324,39 @@ test('Claude keeps live percentages tied to the model that reported its window',
   assert.equal((await read('large'))[0], '500 / 5,000 tokens');
   assert.deepEqual(await read('unknown'), ['500 tokens']);
 });
+
+test('a hire runs on the engine the orchestrator asks for, when the host and policy allow it', async (t) => {
+  const { Offices } = require('../dist/office');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-hire-engine-'));
+  const prompts = [];
+  const host = new Offices(dir, dir, async (agent, cwd, prompt) => { prompts.push(prompt); return '{"Reply":"ok"}'; },
+    undefined, engine => engine === 'Antigravity');
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  host.change({ Action: 'office', Name: 'Test office', Root: dir,
+    Lead: { Name: 'Orchestrator', Engine: 'Claude', Model: 'opus', Effort: 'high' } });
+  host.stop();
+  const o = host.list[0], lead = o.Agents[0];
+  const job = { Kind: 'review', AgentID: lead.ID, Brief: 'x', TaskID: '', Depth: 0 };
+  const hire = (Name, Engine) => host.decide(o, lead, { ...job }, JSON.stringify({ Hire: { Name, Engine },
+    Task: { Title: Name, Brief: 'Do it', Assignee: Name, Status: 'To-Do' }, Dispatch: true }));
+  const settings = name => { const a = o.Agents.find(v => v.Name === name); return [a.Engine, a.Model, a.Effort]; };
+  assert.equal(hire('Uma', 'antigravity'), true);
+  assert.deepEqual(settings('Uma'), ['Antigravity', '', '']);
+  assert.equal(hire('Ben'), true);
+  assert.deepEqual(settings('Ben'), ['Claude', 'opus', 'high']);
+  // Codex is not installed on this host.
+  assert.equal(hire('Cal', 'Codex'), false);
+  assert.match(o.Queue[0].Correction, /one of Claude, Antigravity/);
+  assert.equal(o.Agents.length, 3);
+});
+
+test('a signed-out Claude turn says how to sign in', () => {
+  const { signInError } = require('../dist/runner');
+  const cli = { executable: 'C:\\Tools Here\\claude.exe', args: [] };
+  const message = signInError(Error('Not logged in · Please run /login'), cli, 'win32').message;
+  assert.match(message, /not signed in/);
+  assert.ok(message.includes('& "C:\\Tools Here\\claude.exe" auth login'));
+  assert.ok(!signInError(Error('Please run /login'), cli, 'linux').message.includes('& '));
+  const other = Error('Rate limit reached.');
+  assert.equal(signInError(other, cli), other);
+});

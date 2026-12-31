@@ -1,5 +1,5 @@
 import { contextTrigger, seedOfficeRules, makeRule, nextTime, record, skipReason, type Rule, type Signal } from './automations';
-import { engineEnv, localExecutable } from './catalog';
+import { engineEnv, launcher, localExecutable } from './catalog';
 import { execFile, spawn } from 'node:child_process';
 import { defaultGuardrails, guardrails, refUpdates, type Guardrails } from './guardrails';
 import { agentWorktree } from './worktree';
@@ -550,19 +550,24 @@ const compacts = (engine: Agent['Engine']) => engine !== 'Custom' && engine !== 
 const workerModel = (model: string) => (/orchestrator/i.test(model) ? '' : model);
 // The orchestrator can grow its own team up to this size, counting itself.
 const maxAgents = 8;
-// A hire copies the orchestrator's engine, so it must be one the office policy accepts for a worker.
-function canHire(o: Office) {
-  const engine = o.Agents.find((a) => a.ID === o.Lead)?.Engine;
+// Which engines a new specialist may run on: installed here and accepted for a worker by the office
+// policy. The orchestrator's own engine comes first and is the default.
+function hireEngines(o: Office, installed: (engine: Agent['Engine']) => boolean): Agent['Engine'][] {
+  const lead = o.Agents.find((a) => a.ID === o.Lead)?.Engine;
   const native = o.Guardrails?.native;
-  return o.Agents.length < maxAgents && engine !== undefined && engine !== 'Custom' &&
-    !(native === 'files' && engine !== 'Claude') && !(native === 'ask' && engine === 'Antigravity');
+  if (o.Agents.length >= maxAgents || lead === undefined || lead === 'Custom') return [];
+  return [lead, ...(['Codex', 'Claude', 'Antigravity'] as const).filter((e) => e !== lead && installed(e))]
+    .filter((e) => !(native === 'files' && e !== 'Claude') && !(native === 'ask' && e === 'Antigravity'));
 }
-function delegation(o: Office) {
-  if (!canHire(o))
+function delegation(o: Office, engines: Agent['Engine'][]) {
+  if (!engines.length)
     return 'Assign work to a roster specialist. Pick yourself only if there is none.';
   return 'Delegate all repository work, including reading code, running tests, reviews and edits, to a specialist. ' +
     'Do not assign it to yourself unless the operator asks you to. When no roster specialist fits, add one: ' +
-    'return Hire {Name,Role,Description,Goals} with Dispatch:true and a Task whose Assignee is that Name. ' +
+    'return Hire {Name,Role,Description,Goals,Engine} with Dispatch:true and a Task whose Assignee is that Name. ' +
+    'Engine is one of ' + engines.join(', ') + '; omit it to use ' + engines[0] + '. ' +
+    'Follow any preference the operator or your role profile states about which engine does which work; ' +
+    'a specialist on another engine does not fit that work. ' +
     'Give each one the role the task calls for, such as tester or code reviewer, never orchestrator or coordinator. ' +
     'Reuse existing specialists where they fit. The office holds at most ' + maxAgents + ' agents.';
 }
@@ -603,6 +608,7 @@ export class Offices {
     _root: string,
     private runner: Runner = runAgent,
     private compact = compactSession,
+    private installed = (engine: Agent['Engine']) => engine !== 'Custom' && Boolean(launcher(engine)),
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.path = join(dir, 'offices.json');
@@ -1818,7 +1824,7 @@ export class Offices {
               })
             : instructions +
               '\n' +
-              delegation(o) +
+              delegation(o, hireEngines(o, this.installed)) +
               '\n' +
               JSON.stringify({
                 office: o.Name,
@@ -2129,18 +2135,26 @@ export class Offices {
       const name = hire.Name.trim();
       // Naming an agent already on the roster reuses it.
       let member = o.Agents.find((v) => v.ID !== o.Lead && v.Name.toLowerCase() === name.toLowerCase());
-      if (!member && canHire(o))
+      const engines = member ? [] : hireEngines(o, this.installed);
+      const wanted = String(hire.Engine ?? '').trim().toLowerCase();
+      const engine = wanted ? engines.find((e) => e.toLowerCase() === wanted) : engines[0];
+      if (engines.length && !engine) issue = 'Hire Engine must be one of ' + engines.join(', ') + '.';
+      // Model and effort names belong to an engine, so another engine starts from its CLI defaults.
+      const same = engine === a.Engine;
+      if (engine)
         member = hired = {
           ID: randomUUID(), Name: name.slice(0, 80), Workspace: 'shared', Avatar: chooseAvatar(o.Agents),
           Role: String(hire.Role ?? '').trim(), Description: String(hire.Description ?? '').trim(),
-          Goals: String(hire.Goals ?? '').trim(), Engine: a.Engine, Model: workerModel(a.Model), Effort: a.Effort,
+          Goals: String(hire.Goals ?? '').trim(), Engine: engine, Model: same ? workerModel(a.Model) : '', Effort: same ? a.Effort : '',
           Command: '', Args: [], Context: '',
         };
       if (member && proposed && typeof proposed === 'object' && (!proposed.Assignee || proposed.Assignee === hire.Name))
         proposed.Assignee = member.ID;
     }
     const roster = hired ? [...o.Agents, hired] : o.Agents;
-    if (
+    if (issue) {
+      // The hire itself was refused; the rest of the decision is checked on the corrected reply.
+    } else if (
       !decision ||
       typeof decision !== 'object' ||
       Array.isArray(decision) ||
