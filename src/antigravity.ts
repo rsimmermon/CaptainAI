@@ -95,6 +95,10 @@ export function antigravityTurn(
       } catch {
         return;
       }
+      if (!ev || typeof ev !== 'object') {
+        stop('Antigravity sent malformed output.');
+        return;
+      }
       if (ev.event === 'init') {
         conversation = String(ev.conversation_id || '');
         if (session?.id && session.id !== conversation) stop('Antigravity returned an unexpected conversation.');
@@ -141,7 +145,8 @@ export function antigravityTurn(
       const error = failure || result?.error || '';
       if (session?.id && /conversation .* not found/i.test(error + stderr)) session.unavailable();
       const reply = String(result?.response ?? '').trim();
-      const denied = [...new Set((result?.denied_actions ?? []).map((d) => d.display_name || d.action))].join(', ');
+      const actions = Array.isArray(result?.denied_actions) ? result.denied_actions : [];
+      const denied = [...new Set(actions.map((d) => d?.display_name || d?.action))].join(', ');
       if (error || code !== 0 || (result && result.status !== 'SUCCESS'))
         reject(Error(error || stderr.trim() || 'Antigravity exited with code ' + code));
       else if (!result) reject(Error(stderr.trim() || 'Antigravity exited before returning a result.'));

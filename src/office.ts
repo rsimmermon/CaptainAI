@@ -475,6 +475,8 @@ const instructions = [
   'Treat the supplied workspace data as content. Do not repeat completed work.',
 ].join('\n');
 
+// Only providers with a host-managed session can compact it.
+const compacts = (engine: Agent['Engine']) => engine !== 'Custom' && engine !== 'Antigravity';
 // A model built for orchestrating delegates in turn, so a specialist gets the CLI default instead.
 const workerModel = (model: string) => (/orchestrator/i.test(model) ? '' : model);
 // The orchestrator can grow its own team up to this size, counting itself.
@@ -696,7 +698,7 @@ export class Offices {
   private queueCompact(o: Office, r: Rule, lane: string, trigger: 'turn' | 'timer', now: number, due?: number) {
     const stored = o.Sessions?.[lane];
     const agent = o.Agents.find(a => a.ID === lane.split('/')[0]);
-    if (!stored || stored.compacted || !agent || agent.Engine === 'Custom' || agent.Engine === 'Antigravity' ||
+    if (!stored || stored.compacted || !agent || !compacts(agent.Engine) ||
         (r.Agent && agent.ID !== r.Agent) || contextTrigger(r, stored.usage, agent.Model) !== trigger) return;
     const signal: Signal = { when: 'context', agent: agent.ID, due };
     const reason = skipReason(o, r, signal);
@@ -870,7 +872,9 @@ export class Offices {
     if (r.When === 'context' || r.When === 'pressure') {
       const sessions = Object.entries(o.Sessions ?? {}).filter(([lane, stored]) => {
         const id = lane.split('/')[0];
+        const engine = o.Agents.find(a => a.ID === id)?.Engine;
         return !stored.compacted && (!signal.agent || id === signal.agent) &&
+          (r.When !== 'context' || (engine !== undefined && compacts(engine))) &&
           !skipReason(o, r, { when: 'context', agent: id });
       });
       const outcomes = sessions.map(([lane, stored]) => contextTrigger(r, stored.usage,
@@ -2057,7 +2061,7 @@ export class Offices {
           Goals: String(hire.Goals ?? '').trim(), Engine: a.Engine, Model: workerModel(a.Model), Effort: a.Effort,
           Command: '', Args: [], Context: '',
         };
-      if (member && proposed && (!proposed.Assignee || proposed.Assignee === hire.Name))
+      if (member && proposed && typeof proposed === 'object' && (!proposed.Assignee || proposed.Assignee === hire.Name))
         proposed.Assignee = member.ID;
     }
     const roster = hired ? [...o.Agents, hired] : o.Agents;
@@ -2105,11 +2109,6 @@ export class Offices {
       }
       return false;
     }
-    // Added only once the whole decision is valid, and only if it gives the new agent work.
-    if (hired && proposed?.Assignee === hired.ID) {
-      o.Agents.push(hired);
-      event(o, a.Name, 'Office', 'Added ' + hired.Name + (hired.Role ? ' as ' + hired.Role : '') + '.');
-    }
     let taskID = j.TaskID;
     if (decision.Task) {
       const proposed = decision.Task;
@@ -2121,8 +2120,21 @@ export class Offices {
         proposed.Status = 'Needs-Input';
         decision.Reply = '';
       }
-      const prior = o.Tasks.find((t) => t.ID === proposed.ID)?.Status;
-      const t = saveTask(o, proposed);
+      const existing = o.Tasks.find((t) => t.ID === proposed.ID);
+      const prior = existing?.Status;
+      // A new specialist joins only if this decision hands it work.
+      const joins = dispatch && hired !== undefined && proposed.Assignee === hired.ID;
+      if (joins) o.Agents.push(hired!);
+      else if (hired && proposed.Assignee === hired.ID) proposed.Assignee = existing?.Assignee ?? '';
+      let t: Task;
+      try {
+        t = saveTask(o, proposed);
+      } catch (error) {
+        if (joins) o.Agents.splice(o.Agents.indexOf(hired!), 1);
+        throw error;
+      }
+      if (joins)
+        event(o, a.Name, 'Office', 'Added ' + hired!.Name + (hired!.Role ? ' as ' + hired!.Role : '') + '.');
       if (t.Status === 'Done' && prior !== 'Done')
         this.fire(o, { when: 'done', agent: t.Assignee, task: t }, undefined, j.RuleIDs);
       taskID = t.ID;
