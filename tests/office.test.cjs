@@ -94,10 +94,10 @@ test('pull requests page through GitHub results with branches, labels, and exact
   const catalog = require('../dist/catalog');
   const original = catalog.localExecutable;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-pr-pages-'));
-  const gh = path.join(dir, 'gh-mock');
+  const gh = path.join(dir, 'gh-mock.js');
   const log = path.join(dir, 'calls.jsonl');
   execFileSync('git', ['init', dir]);
-  fs.writeFileSync(gh, '#!' + process.execPath + '\n' + `
+  fs.writeFileSync(gh, `
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
@@ -116,10 +116,22 @@ else {
   console.log(JSON.stringify({data:mine?{search:{issueCount:125,nodes,pageInfo}}:
     {repository:{pullRequests:{totalCount:125,nodes,pageInfo}}}}));
 }
-`, {mode:0o755});
+`);
   catalog.localExecutable = (name, ...args) => name === 'gh' ? gh : original(name, ...args);
   t.after(() => { catalog.localExecutable = original; fs.rmSync(dir, {recursive:true,force:true}); });
+  // Windows cannot launch a script by its shebang line, so run the mock through Node.
+  const childProcess = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { execFile } = childProcess;
+  const viaNode = (file, args) => file === gh ? [process.execPath, [gh, ...args]] : [file, args];
+  const mockExecFile = (file, args, ...rest) => execFile(...viaNode(file, args), ...rest);
+  mockExecFile[promisify.custom] = (file, args, options) =>
+    execFile[promisify.custom](...viaNode(file, args), options);
+  // The module keeps the execFile it sees while loading, so load a fresh copy.
+  childProcess.execFile = mockExecFile;
+  delete require.cache[require.resolve('../dist/pull-requests')];
   const { pullRequests } = require('../dist/pull-requests');
+  childProcess.execFile = execFile;
   const second = await pullRequests(dir, 'open', '', 'all', 2, 50);
   assert.equal(second.total, 125);
   assert.equal(second.rows.length, 50);
