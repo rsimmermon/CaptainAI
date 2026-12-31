@@ -630,6 +630,56 @@ test('an unavailable last opened office shows the chooser', () => {
   assert.equal(vm.runInNewContext('office.ID', ctx), 'available');
 });
 
+test('the office list shows each orchestrator status and switches in place', () => {
+  const vm = require('node:vm');
+  const elements = new Map();
+  const node = (selector) => {
+    if (!elements.has(selector)) elements.set(selector, { textContent: '', innerHTML: '' });
+    return elements.get(selector);
+  };
+  const storage = new Map([['captain-office', 'a']]);
+  let click;
+  const ctx = {
+    URLSearchParams, location: { hash: '' },
+    localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    document: { querySelector: node, addEventListener: (type, fn) => { if (type === 'click') click = fn; } },
+    fetch: () => new Promise(() => {}), setInterval() {},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  vm.runInNewContext('render=()=>{}', ctx);
+  const make = (ID, Name, extra) => ({ ID, Name, Root: '/' + ID, Lead: ID + '-lead', Revision: 1,
+    Agents: [{ ID: ID + '-lead', Name: 'Captain' }, { ID: ID + '-worker', Name: 'Maya' }],
+    Tasks: [], Queue: [], Inbox: [], Questions: [], Running: null, ...extra });
+  const list = [
+    make('a', 'Alpha'),
+    make('b', 'Beta', { Running: { Kind: 'work', AgentID: 'b-worker' } }),
+    make('c', 'Gamma', { Questions: [{ ID: 'q', State: 'open', AgentID: 'c-worker' }] }),
+    make('d', '<Delta>', { Running: { Kind: 'review', AgentID: 'd-lead' } }),
+  ];
+  ctx.update(list);
+  const shown = () => [...node('#office-switcher').innerHTML.matchAll(/data-office-switch="(\w)".*?<span>(.*?)<\/span><\/span>/g)]
+    .map((m) => m[1] + ':' + m[2]);
+  assert.deepEqual(shown(), ['a:Idle', 'b:Idle · Maya working', 'c:Needs You', 'd:Working']);
+  assert.match(node('#office-switcher').innerHTML, /&lt;Delta&gt;/);
+  assert.match(node('#office-switcher').innerHTML, /data-office-option="\+"/);
+  click({ target: { closest: (selector) => selector === 'button' ? { dataset: { officeSwitch: 'c' } } : null } });
+  assert.equal(storage.get('captain-office'), 'c');
+  assert.equal(node('#crumb').textContent, 'Gamma');
+  assert.match(node('#office-switcher').innerHTML, /data-office-switch="c"[^>]*aria-current="true"/);
+  // A change in an office that is not displayed still reaches the list.
+  list[1].Running = null;
+  ctx.update(list);
+  assert.equal(shown()[1], 'b:Idle');
+  const press = (id) => click({ target: { closest: (selector) => selector === 'button' ? { id, dataset: {} } : null } });
+  click({ target: { closest: (selector) => selector === 'button' ? { dataset: { officeSwitch: 'a' } } : null } });
+  press('toggle-offices');
+  assert.doesNotMatch(node('#office-switcher').innerHTML, /office-tab|office-new/);
+  assert.match(node('#office-switcher').innerHTML, /aria-expanded="false".*1 needs you/);
+  assert.equal(storage.get('captain-offices-collapsed'), 'yes');
+  press('toggle-offices');
+  assert.equal(shown().length, 4);
+});
+
 test('new office setup guides the folder, orchestrator, and name before creation', async () => {
   const vm = require('node:vm');
   const elements = new Map();

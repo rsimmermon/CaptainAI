@@ -132,6 +132,7 @@ function update(list) {
   offices = list;
   office = list.find((o) => o.ID === selectedOffice);
   $('#connection').textContent = 'Host connected';
+  paintOffices();
   if (managingOffices || !office || page === 'Offices') {
     const next = 'choose:' + list.map((o) => o.ID + ':' + o.Name + ':' + o.Revision + ':' + Boolean(o.Running)).join('|');
     if (next !== revision) {
@@ -606,15 +607,15 @@ function recipient() {
     page === 'Session' ? sessionID : page === 'Conversations' ? inboxRecipient : office.Lead;
   return office.Agents.find((a) => a.ID === key) || office.Agents.find((a) => a.ID === office.Lead);
 }
-function tasksFor(a) {
-  return office.Tasks.filter(
+function tasksFor(a, o = office) {
+  return (o.Tasks || []).filter(
     (t) =>
-      t.Assignee === a.ID || (a.ID === office.Lead && !t.Assignee && t.Status === 'Needs-Input'),
+      t.Assignee === a.ID || (a.ID === o.Lead && !t.Assignee && t.Status === 'Needs-Input'),
   );
 }
 let needsView = false;
-function pendingQuestions(agent) {
-  return (office.Questions || []).filter(
+function pendingQuestions(agent, o = office) {
+  return (o.Questions || []).filter(
     (q) => q.State === 'open' && (!agent || (q.SubjectAgentID || q.AgentID) === agent.ID),
   );
 }
@@ -641,35 +642,85 @@ function inboxFilter(mode) {
     '</button>'
   );
 }
-function agentStatus(a) {
-  if (pendingQuestions(a).length) return 'Needs You';
-  if (office.Running?.AgentID === a.ID) return office.Running.Kind === 'compact' ? 'Compacting' : 'Working';
-  const tasks = tasksFor(a);
+function agentStatus(a, o = office) {
+  if (pendingQuestions(a, o).length) return 'Needs You';
+  if (o.Running?.AgentID === a.ID) return o.Running.Kind === 'compact' ? 'Compacting' : 'Working';
+  const tasks = tasksFor(a, o);
   if (
     tasks.some(
       (t) =>
         t.Status === 'Needs-Input' &&
-        !(office.Questions || []).some(
+        !(o.Questions || []).some(
           (q) => q.TaskID === t.ID && (q.State === 'review' || q.Delivery === 'queued'),
         ),
     )
   )
     return 'Awaiting input';
-  if (office.Queue.some((j) => j.AgentID === a.ID)) return 'Queued';
+  if (o.Queue?.some((j) => j.AgentID === a.ID)) return 'Queued';
   if (a.LastError) return 'Failed';
   if (tasks.some((t) => t.Status === 'Blocked')) return 'Blocked';
   if (a.SessionState === 'sleeping' || (!a.SessionState && a.LastTurnEndedAt && Date.now() - a.LastTurnEndedAt >= 15 * 60_000)) return 'Sleeping';
   return 'Idle';
 }
 // A queued agent names the run it is behind, since an office runs one turn at a time.
-function statusLabel(a, status = agentStatus(a)) {
-  const ahead = status === 'Queued' && office.Running && office.Running.AgentID !== a.ID &&
-    office.Agents.find((v) => v.ID === office.Running.AgentID);
+function statusLabel(a, status = agentStatus(a), o = office) {
+  const ahead = status === 'Queued' && o.Running && o.Running.AgentID !== a.ID &&
+    o.Agents.find((v) => v.ID === o.Running.AgentID);
   return ahead ? 'Waiting for ' + ahead.Name : status;
 }
 function badge(a) {
   const status = agentStatus(a);
   return '<span class="session-status" data-state="' + status + '"><i></i>' + esc(statusLabel(a, status)) + '</span>';
+}
+// The orchestrator's status for one office, plus anything elsewhere in it worth switching for:
+// an open question from any agent, or the specialist whose turn is running.
+function officeStatus(o) {
+  const lead = o.Agents.find((a) => a.ID === o.Lead);
+  const questions = pendingQuestions(undefined, o).length;
+  if (questions)
+    return { state: 'Needs You', label: 'Needs You' + (questions > 1 ? ' · ' + questions + ' questions' : '') };
+  if (!lead) return { state: 'Idle', label: 'Idle' };
+  const state = agentStatus(lead, o);
+  const worker = o.Running && o.Running.AgentID !== lead.ID &&
+    o.Agents.find((a) => a.ID === o.Running.AgentID);
+  if (worker && state !== 'Queued')
+    return { state: 'Working', label: state + ' · ' + worker.Name + ' working' };
+  return { state, label: statusLabel(lead, state, o) };
+}
+let switcherMarkup = '';
+const officesCollapsed = () => localStorage.getItem('captain-offices-collapsed') === 'yes';
+function paintOffices() {
+  const region = $('#office-switcher');
+  if (!region || managingOffices) return;
+  const collapsed = officesCollapsed();
+  // A closed list still says when an office that is not on screen is waiting on the operator.
+  const waiting = collapsed
+    ? offices.filter((o) => o.ID !== office?.ID && officeStatus(o).state === 'Needs You').length
+    : 0;
+  const markup = offices.length
+    ? '<div class="office-switcher-head"><button type="button" id="toggle-offices" aria-expanded="' + !collapsed + '">' +
+      '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>Offices</button>' +
+      (waiting ? '<span class="office-waiting">' + waiting + (waiting === 1 ? ' needs' : ' need') + ' you</span>' : '') +
+      (collapsed ? '' : '<button type="button" class="office-new" data-office-option="+" aria-label="New office" title="New office">+ New</button>') +
+      '</div>' + (collapsed ? '' : '<div class="office-tabs">' + offices.map((o) => {
+        const status = officeStatus(o);
+        return '<button type="button" class="office-tab" data-office-switch="' + esc(o.ID) + '" title="' +
+          esc(o.Name + ' — ' + o.Root) + '"' + (o.ID === office?.ID ? ' aria-current="true"' : '') +
+          '><strong>' + esc(o.Name) + '</strong><span class="session-status" data-state="' + status.state +
+          '"><i></i><span>' + esc(status.label) + '</span></span></button>';
+      }).join('') + '</div>')
+    : '';
+  region.hidden = !markup;
+  // Repainting only on change keeps keyboard focus and the list's scroll position between polls.
+  if (markup === switcherMarkup) return;
+  const focused = document.activeElement?.dataset?.officeSwitch;
+  const previous = region.querySelector?.('.office-tabs');
+  const scroll = [previous?.scrollTop || 0, previous?.scrollLeft || 0];
+  region.innerHTML = switcherMarkup = markup;
+  const list = region.querySelector?.('.office-tabs');
+  if (!list) return;
+  [list.scrollTop, list.scrollLeft] = scroll;
+  if (focused) [...list.children].find((b) => b.dataset.officeSwitch === focused)?.focus({ preventScroll: true });
 }
 function contextPercent(value) {
   const text = String(value ?? '').trim();
@@ -2120,6 +2171,16 @@ document.addEventListener('click', (e) => {
   if (!btn) return;
   if (btn.id === 'office-manager-cancel') return window.close();
   if (btn.id === 'office-menu') return openOfficeMenu();
+  if (btn.id === 'toggle-offices') {
+    localStorage.setItem('captain-offices-collapsed', officesCollapsed() ? 'no' : 'yes');
+    paintOffices();
+    $('#toggle-offices')?.focus?.({ preventScroll: true });
+    return;
+  }
+  if (btn.dataset.officeSwitch) {
+    if (btn.dataset.officeSwitch !== office?.ID || page === 'Offices') chooseOffice(btn.dataset.officeSwitch);
+    return;
+  }
   if (btn.dataset.officeOption) {
     if ($('#dialog').open) $('#dialog').close();
     return chooseOffice(btn.dataset.officeOption);

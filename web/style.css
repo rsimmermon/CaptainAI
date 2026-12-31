@@ -865,3 +865,42 @@ body.office-manager-window { display: block; }
 .office-manager-window > aside, .office-manager-window > #nav-divider, .office-manager-window main > header { display: none; }
 .office-manager-window .office-setup { margin-inline: auto; }
 .office-current { color: #34554a; background: #e8f1e6; padding: 3px 7px; border-radius: 6px; font-size: 12px; }
+
+/* Office switcher in the navigation rail. */
+#office-switcher { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 96px; max-height: 34dvh; margin-top: auto; padding: 10px 0; border-top: 1px solid #3d5b4d; }
+#office-switcher[hidden] { display: none; }
+#office-switcher:has(#toggle-offices[aria-expanded='false']) { flex: none; min-height: 0; }
+#office-switcher:not([hidden]) ~ .railfoot { margin-top: 0; }
+.office-switcher-head { display: flex; align-items: center; gap: 8px; padding: 0 6px 0 8px; }
+.office-switcher-head:not(:last-child) { padding-bottom: 6px; }
+#toggle-offices { display: flex; align-items: center; gap: 7px; margin-right: auto; padding: 4px 7px; border-radius: 6px; color: #adbfaf; font: 650 10px/1.5 ui-monospace, Consolas, monospace; letter-spacing: 0.12em; text-transform: uppercase; }
+#toggle-offices svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+#toggle-offices[aria-expanded='false'] svg { transform: rotate(-90deg); }
+.office-new { padding: 3px 8px; border: 1px solid #638071; border-radius: 6px; color: #cbdacb; font: 650 11px/1.5 system-ui, sans-serif; white-space: nowrap; }
+.office-waiting { color: #f4cc89; font-size: 11px; font-weight: 650; white-space: nowrap; }
+.office-tabs { display: grid; gap: 3px; min-height: 0; overflow: auto; }
+.office-tab { display: grid; gap: 1px; min-width: 0; padding: 7px 12px; border-left: 3px solid transparent; border-radius: 7px; text-align: left; color: #cddace; }
+.office-tab:hover { background: #254a40; }
+.office-tab[aria-current] { background: #2b5145; border-left-color: var(--lime); color: #f4f8ed; }
+.office-tab:focus-visible { outline-offset: -3px; }
+.office-tab strong, .office-tab .session-status > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.office-tab strong { font-size: 13px; }
+.office-tab .session-status { display: flex; min-width: 0; color: #adc2b6; }
+.office-tab .session-status i { flex: none; background: #839087; }
+.office-tab .session-status:is([data-state='Working'], [data-state='Compacting']) i { background: #6fd39b; }
+.office-tab .session-status:is([data-state='Needs You'], [data-state='Awaiting input'], [data-state='Queued']) i { background: #f0ac52; }
+.office-tab .session-status:is([data-state='Failed'], [data-state='Blocked']) i { background: #ee8574; }
+.office-tab .session-status[data-state='Sleeping'] i { background: #a99fd4; }
+.office-tab .session-status[data-state='Needs You'] { color: #f4cc89; font-weight: 650; }
+@media (max-width: 720px) {
+  #office-switcher { grid-column: 1 / -1; min-width: 0; min-height: 0; max-height: none; margin: 0; padding: 8px 0 0; }
+  .office-switcher-head { padding: 0; }
+  .office-tabs { display: flex; gap: 6px; overflow-x: auto; }
+  .office-tab { flex: 0 0 auto; max-width: 70vw; padding: 5px 10px; border: 1px solid #3d5b4d; }
+  .office-tab[aria-current] { border-color: var(--lime); }
+}
+@media (min-width: 721px) {
+  /* Keep room for the expanded agent list, and let the navigation scroll before rows overlap. */
+  .tree-open #office-switcher { max-height: 22dvh; }
+  .tree-open .agents-nav-group { flex-shrink: 0; min-height: 180px; max-height: 45dvh; }
+}
