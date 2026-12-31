@@ -867,10 +867,17 @@ body.office-manager-window { display: block; }
 .office-current { color: #34554a; background: #e8f1e6; padding: 3px 7px; border-radius: 6px; font-size: 12px; }
 
 /* Office switcher in the navigation rail. */
-#office-switcher { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 96px; max-height: 34dvh; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid #3d5b4d; }
+#office-switcher { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 96px; max-height: 34dvh; margin-top: auto; padding: 10px 0; border-top: 1px solid #3d5b4d; }
 #office-switcher[hidden] { display: none; }
-.office-switcher-head { display: flex; align-items: center; justify-content: space-between; padding: 0 6px 6px 15px; color: #adbfaf; font: 650 10px/1.5 ui-monospace, Consolas, monospace; letter-spacing: 0.12em; text-transform: uppercase; }
-.office-switcher-head button { padding: 3px 8px; border: 1px solid #638071; border-radius: 6px; color: #cbdacb; font: 650 11px/1.5 system-ui, sans-serif; letter-spacing: 0; white-space: nowrap; }
+#office-switcher:has(#toggle-offices[aria-expanded='false']) { flex: none; min-height: 0; }
+#office-switcher:not([hidden]) ~ .railfoot { margin-top: 0; }
+.office-switcher-head { display: flex; align-items: center; gap: 8px; padding: 0 6px 0 8px; }
+.office-switcher-head:not(:last-child) { padding-bottom: 6px; }
+#toggle-offices { display: flex; align-items: center; gap: 7px; margin-right: auto; padding: 4px 7px; border-radius: 6px; color: #adbfaf; font: 650 10px/1.5 ui-monospace, Consolas, monospace; letter-spacing: 0.12em; text-transform: uppercase; }
+#toggle-offices svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.8; }
+#toggle-offices[aria-expanded='false'] svg { transform: rotate(-90deg); }
+.office-new { padding: 3px 8px; border: 1px solid #638071; border-radius: 6px; color: #cbdacb; font: 650 11px/1.5 system-ui, sans-serif; white-space: nowrap; }
+.office-waiting { color: #f4cc89; font-size: 11px; font-weight: 650; white-space: nowrap; }
 .office-tabs { display: grid; gap: 3px; min-height: 0; overflow: auto; }
 .office-tab { display: grid; gap: 1px; min-width: 0; padding: 7px 12px; border-left: 3px solid transparent; border-radius: 7px; text-align: left; color: #cddace; }
 .office-tab:hover { background: #254a40; }
@@ -886,8 +893,8 @@ body.office-manager-window { display: block; }
 .office-tab .session-status[data-state='Sleeping'] i { background: #a99fd4; }
 .office-tab .session-status[data-state='Needs You'] { color: #f4cc89; font-weight: 650; }
 @media (max-width: 720px) {
-  #office-switcher { grid-column: 1 / -1; min-width: 0; min-height: 0; max-height: none; margin: 0; padding: 0 0 8px; }
-  .office-switcher-head { padding: 0 0 5px; }
+  #office-switcher { grid-column: 1 / -1; min-width: 0; min-height: 0; max-height: none; margin: 0; padding: 8px 0 0; }
+  .office-switcher-head { padding: 0; }
   .office-tabs { display: flex; gap: 6px; overflow-x: auto; }
   .office-tab { flex: 0 0 auto; max-width: 70vw; padding: 5px 10px; border: 1px solid #3d5b4d; }
   .office-tab[aria-current] { border-color: var(--lime); }

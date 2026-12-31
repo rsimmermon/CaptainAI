@@ -688,19 +688,27 @@ function officeStatus(o) {
   return { state, label: statusLabel(lead, state, o) };
 }
 let switcherMarkup = '';
+const officesCollapsed = () => localStorage.getItem('captain-offices-collapsed') === 'yes';
 function paintOffices() {
   const region = $('#office-switcher');
   if (!region || managingOffices) return;
+  const collapsed = officesCollapsed();
+  // A closed list still says when an office that is not on screen is waiting on the operator.
+  const waiting = collapsed
+    ? offices.filter((o) => o.ID !== office?.ID && officeStatus(o).state === 'Needs You').length
+    : 0;
   const markup = offices.length
-    ? '<div class="office-switcher-head"><span>Offices</span>' +
-      '<button type="button" data-office-option="+" aria-label="New office" title="New office">+ New</button></div>' +
-      '<div class="office-tabs">' + offices.map((o) => {
+    ? '<div class="office-switcher-head"><button type="button" id="toggle-offices" aria-expanded="' + !collapsed + '">' +
+      '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>Offices</button>' +
+      (waiting ? '<span class="office-waiting">' + waiting + (waiting === 1 ? ' needs' : ' need') + ' you</span>' : '') +
+      (collapsed ? '' : '<button type="button" class="office-new" data-office-option="+" aria-label="New office" title="New office">+ New</button>') +
+      '</div>' + (collapsed ? '' : '<div class="office-tabs">' + offices.map((o) => {
         const status = officeStatus(o);
         return '<button type="button" class="office-tab" data-office-switch="' + esc(o.ID) + '" title="' +
           esc(o.Name + ' — ' + o.Root) + '"' + (o.ID === office?.ID ? ' aria-current="true"' : '') +
           '><strong>' + esc(o.Name) + '</strong><span class="session-status" data-state="' + status.state +
           '"><i></i><span>' + esc(status.label) + '</span></span></button>';
-      }).join('') + '</div>'
+      }).join('') + '</div>')
     : '';
   region.hidden = !markup;
   // Repainting only on change keeps keyboard focus and the list's scroll position between polls.
@@ -2163,6 +2171,12 @@ document.addEventListener('click', (e) => {
   if (!btn) return;
   if (btn.id === 'office-manager-cancel') return window.close();
   if (btn.id === 'office-menu') return openOfficeMenu();
+  if (btn.id === 'toggle-offices') {
+    localStorage.setItem('captain-offices-collapsed', officesCollapsed() ? 'no' : 'yes');
+    paintOffices();
+    $('#toggle-offices')?.focus?.({ preventScroll: true });
+    return;
+  }
   if (btn.dataset.officeSwitch) {
     if (btn.dataset.officeSwitch !== office?.ID || page === 'Offices') chooseOffice(btn.dataset.officeSwitch);
     return;

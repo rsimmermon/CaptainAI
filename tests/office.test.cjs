@@ -670,6 +670,14 @@ test('the office list shows each orchestrator status and switches in place', () 
   list[1].Running = null;
   ctx.update(list);
   assert.equal(shown()[1], 'b:Idle');
+  const press = (id) => click({ target: { closest: (selector) => selector === 'button' ? { id, dataset: {} } : null } });
+  click({ target: { closest: (selector) => selector === 'button' ? { dataset: { officeSwitch: 'a' } } : null } });
+  press('toggle-offices');
+  assert.doesNotMatch(node('#office-switcher').innerHTML, /office-tab|office-new/);
+  assert.match(node('#office-switcher').innerHTML, /aria-expanded="false".*1 needs you/);
+  assert.equal(storage.get('captain-offices-collapsed'), 'yes');
+  press('toggle-offices');
+  assert.equal(shown().length, 4);
 });
 
 test('new office setup guides the folder, orchestrator, and name before creation', async () => {
