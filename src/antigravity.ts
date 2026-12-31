@@ -29,9 +29,9 @@ export function antigravityArgs(
   args.push(worker && native === 'default' ? '--mode=accept-edits' : '--settings=' + denyChanges);
   for (const directory of new Set(files.map((f) => dirname(f.path)))) args.push('--add-dir=' + directory);
   if (settings.Model) args.push('--model=' + settings.Model);
-  // Most model IDs carry their own effort, and Antigravity rejects a second one.
-  if (settings.Effort && !/-(none|low|medium|high|xhigh|max)$/.test(settings.Model))
-    args.push('--effort=' + settings.Effort);
+  // A listed model either names its effort or takes none (the Orchestrator models),
+  // and Antigravity rejects --effort for both. It applies to the CLI's default model.
+  else if (settings.Effort) args.push('--effort=' + settings.Effort);
   return args;
 }
 

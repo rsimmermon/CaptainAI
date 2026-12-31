@@ -2687,10 +2687,12 @@ test('Antigravity turns are read-only for the orchestrator and follow the worker
   assert.equal(denied(worker), undefined);
   assert.ok(denied(antigravityArgs(settings, true, 'block')).includes('write_file(*)'));
   assert.throws(() => antigravityArgs(settings, true, 'ask'), /Needs You/);
-  // A model ID that names its effort cannot take a second one.
-  const suffixed = antigravityArgs({ Model: 'gemini-4-carbon-low', Effort: 'medium' }, true);
-  assert.ok(suffixed.includes('--model=gemini-4-carbon-low'));
-  assert.ok(!suffixed.some(a => a.startsWith('--effort')));
+  // A chosen model names its effort or takes none, so a second setting is left out.
+  for (const Model of ['gemini-4-carbon-low', 'gemini-pro-orchestrator-neon']) {
+    const chosen = antigravityArgs({ Model, Effort: 'medium' }, false);
+    assert.ok(chosen.includes('--model=' + Model));
+    assert.ok(!chosen.some(a => a.startsWith('--effort')));
+  }
 });
 
 test('an Antigravity turn sends the prompt on stdin, resumes its conversation and records its steps', async (t) => {
