@@ -51,6 +51,15 @@ interface OfficeQuestion extends Request {
   Delivery?: 'waiting' | 'queued' | 'running' | 'delivered' | 'unconfirmed' | 'cancelled';
 }
 export const stages = ['To-Do', 'In-Progress', 'Blocked', 'Needs-Input', 'Done'] as const;
+// Delivery phases in canonical order. Phase is separate from status and never changes it.
+const phases = ['Analysis', 'Design', 'Code', 'Tests', 'QA', 'Release'] as const;
+type Phase = (typeof phases)[number];
+export interface Plan {
+  Outcome: string;
+  Criteria: string[];
+  Phases: Phase[];
+  Phase: Phase | '';
+}
 export interface Agent {
   ID: string;
   Name: string;
@@ -80,6 +89,8 @@ export interface Task {
   Brief: string;
   Status: string;
   Assignee: string;
+  // Absent unless the task has a delivery plan.
+  Plan?: Plan;
 }
 interface Message {
   Outputs?: OutputFile[];
@@ -429,6 +440,59 @@ function review(o: Office, brief: string, task = '', depth = 0) {
   o.Queue.push(job);
   return job;
 }
+// Applies the supplied plan fields over the saved ones. An empty plan is stored as none.
+function mergePlan(input: unknown, saved?: Plan): Plan | undefined {
+  if (input === undefined) return saved;
+  if (!input || typeof input !== 'object' || Array.isArray(input))
+    throw Error('The delivery plan must be an object.');
+  const { Outcome, Criteria, Phases, Phase }: Record<keyof Plan, unknown> =
+    { Outcome: '', Criteria: [], Phases: [], Phase: '', ...saved, ...input };
+  const strings = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((v) => typeof v === 'string');
+  if (typeof Outcome !== 'string') throw Error('The expected outcome must be text.');
+  if (!strings(Criteria)) throw Error('Acceptance criteria must be a list of text.');
+  if (!strings(Phases)) throw Error('Applicable phases must be a list of phase names.');
+  if (typeof Phase !== 'string') throw Error('The current phase must be text.');
+  const chosen = Phases.map((v) => v.trim());
+  if (chosen.some((v) => !phases.some((p) => p === v)))
+    throw Error('Choose applicable phases from: ' + phases.join(', ') + '.');
+  const applicable = phases.filter((p) => chosen.includes(p));
+  const current = Phase.trim();
+  const phase = applicable.find((p) => p === current) ?? '';
+  if (current && !phase) throw Error('Choose a current phase from the applicable phases.');
+  const plan: Plan = {
+    Outcome: Outcome.replace(/\r\n?/g, '\n').trim(),
+    // The editor shows one criterion per line, so each is kept on a single line.
+    Criteria: Criteria.map((v) => v.trim().replace(/\s*[\r\n]+\s*/g, ' ')).filter(Boolean),
+    Phases: applicable,
+    Phase: phase,
+  };
+  return plan.Outcome || plan.Criteria.length || plan.Phases.length ? plan : undefined;
+}
+function boardText(task: Task) {
+  return [task.Title, task.Plan?.Phase, task.Status].filter(Boolean).join(' · ');
+}
+// Records the old and new text when a save replaces an existing outcome or criteria.
+function logPlanChanges(o: Office, from: string, to: string, task: Task, saved?: Plan) {
+  const list = (criteria?: string[]) => (criteria ?? []).map((v) => '- ' + v).join('\n');
+  for (const [name, before, after] of [
+    ['Expected outcome', saved?.Outcome, task.Plan?.Outcome],
+    ['Acceptance criteria', list(saved?.Criteria), list(task.Plan?.Criteria)],
+  ])
+    if (before && before !== after)
+      event(o, from, to, name + ' changed: ' + task.Title + '\n\nPrevious:\n' + before +
+        '\n\nNew:\n' + (after || 'None'), task.ID);
+}
+// The plan details a worker receives after the task's own brief.
+function planBrief(plan?: Plan) {
+  if (!plan) return '';
+  const parts = [
+    plan.Outcome && 'Expected outcome: ' + plan.Outcome,
+    plan.Criteria.length && 'Acceptance criteria:\n' + plan.Criteria.map((v) => '- ' + v).join('\n'),
+    plan.Phase && 'Current phase: ' + plan.Phase,
+  ].filter(Boolean);
+  return parts.length ? '\n\nDelivery plan\n' + parts.join('\n') : '';
+}
 function saveTask(o: Office, input: Task): Task {
   const task: Task = {
     ID: input.ID || randomUUID(),
@@ -437,6 +501,8 @@ function saveTask(o: Office, input: Task): Task {
     Status: input.Status,
     Assignee: input.Assignee || '',
   };
+  const plan = mergePlan(input.Plan, o.Tasks.find((t) => t.ID === task.ID)?.Plan);
+  if (plan) task.Plan = plan;
   if (!stages.some((s) => s === task.Status)) throw Error('Choose a valid task status.');
   if (task.Assignee && !o.Agents.some((a) => a.ID === task.Assignee))
     throw Error('Agent no longer exists.');
@@ -463,10 +529,13 @@ function saveTask(o: Office, input: Task): Task {
 }
 const instructions = [
   'You are the sole orchestrator of this office. Review the full board, roster, and conversation history before acting.',
-  'Return JSON with Reply (message to operator), optionally Task {ID,Title,Brief,Status,Assignee}, and Dispatch (boolean).',
+  'Return JSON with Reply (message to operator), optionally Task {ID,Title,Brief,Status,Assignee,Plan}, and Dispatch (boolean).',
   'Use agent descriptions and goals to choose an assignee. RequestedAgentID indicates the operator’s preferred specialist. Decide whether to assign, clarify, or reply. Put the full instructions and any needed prior findings into the task brief. Workers report only to you.',
   'Output one valid JSON object. Copy the full assignee ID from the roster. A dispatch must include Task and the boolean Dispatch:true. Never announce an assignment in Reply alone.',
   'Use existing IDs. Omit ID for new tasks. Valid statuses: ' + stages.join(', ') + '.',
+  'Plan is an optional delivery plan: {Outcome:"expected outcome",Criteria:["acceptance criterion"],Phases:["applicable phases"],Phase:"current phase"}. Valid phases: ' +
+    phases.join(', ') + '. Phase must be listed in Phases, or be "" when not set. Omit Plan to keep it, or send only the Plan fields that change; "" or [] clears a field. ' +
+    'Phase is separate from Status. Keep the current phase of a planned task up to date. Change an existing Outcome or Criteria only when the operator asks.',
   'Honor the roster workspace setting. Assign operations on the office checkout to an agent using the shared folder. Private-worktree agents stay on their own branch.',
   'Place every work assignment on the board. Set Dispatch=true with a task to run its brief.',
   'Only workers perform repository work. After a result, update the same card. When operator input is needed, use the Question format below and ask the specific question.',
@@ -1405,10 +1474,11 @@ export class Offices {
       }
       case 'task': {
         if (!c.Task) throw Error('Missing task.');
-        const prior = o.Tasks.find((t) => t.ID === c.Task!.ID)?.Status;
-        if (prior === 'Done') throw Error('Completed tasks are read-only.');
+        const prior = o.Tasks.find((t) => t.ID === c.Task!.ID);
+        if (prior?.Status === 'Done') throw Error('Completed tasks are read-only.');
         const t = saveTask(o, c.Task);
-        event(o, 'You', lead.Name, t.Title + ' · ' + t.Status, t.ID);
+        event(o, 'You', lead.Name, boardText(t), t.ID);
+        logPlanChanges(o, 'You', lead.Name, t, prior?.Plan);
         const job = review(o, 'Review this task update.', t.ID);
         if (t.Status === 'Done')
           this.fire(o, { when: 'done', agent: t.Assignee, task: t }, job);
@@ -2091,6 +2161,12 @@ export class Offices {
     )
       issue = 'The host verification command failed after this task’s latest work turn, so it cannot be Done. ' +
         'Dispatch a fix, or set Needs-Input to ask the operator.';
+    else if (proposed)
+      try {
+        mergePlan(proposed.Plan, o.Tasks.find((v) => v.ID === proposed.ID)?.Plan);
+      } catch (error) {
+        issue = (error as Error).message;
+      }
     if (issue) {
       if (!j.Correction) {
         event(
@@ -2138,13 +2214,14 @@ export class Offices {
       if (t.Status === 'Done' && prior !== 'Done')
         this.fire(o, { when: 'done', agent: t.Assignee, task: t }, undefined, j.RuleIDs);
       taskID = t.ID;
-      event(o, a.Name, 'Board', t.Title + ' · ' + t.Status, t.ID);
+      event(o, a.Name, 'Board', boardText(t), t.ID);
+      logPlanChanges(o, a.Name, 'Board', t, existing?.Plan);
       if (t.Status === 'Needs-Input') {
         requestTaskInput(o, t, decision.Dispatch === true, String(decision.Reply || ''), j);
         decision.Reply = '';
       }
       if (dispatch) {
-        const brief = t.Title + '\n' + t.Brief;
+        const brief = t.Title + '\n' + t.Brief + planBrief(t.Plan);
         event(o, a.Name, o.Agents.find((v) => v.ID === t.Assignee)!.Name, brief, t.ID);
         o.Queue.push({
           AgentID: t.Assignee,

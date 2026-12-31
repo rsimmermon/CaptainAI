@@ -242,20 +242,23 @@ function select(name, label, options, value) {
     '<select name="' +
     name +
     '">' +
-    options
-      .map(
-        ([key, text]) =>
-          '<option value="' +
-          esc(key) +
-          '" ' +
-          (key === value ? 'selected' : '') +
-          '>' +
-          esc(text) +
-          '</option>',
-      )
-      .join('') +
+    optionList(options, value) +
     '</select></label>'
   );
+}
+function optionList(options, value) {
+  return options
+    .map(
+      ([key, text]) =>
+        '<option value="' +
+        esc(key) +
+        '" ' +
+        (key === value ? 'selected' : '') +
+        '>' +
+        esc(text) +
+        '</option>',
+    )
+    .join('');
 }
 function openOfficeMenu() {
   if (managerPopup && !managerPopup.closed) return managerPopup.focus();
@@ -1664,7 +1667,10 @@ function render() {
                   esc(t.ID) +
                   '"><b>' +
                   esc(t.Title) +
-                  '</b><small>' +
+                  '</b>' +
+                  (t.Plan?.Phase && s !== 'Done'
+                    ? '<small class="task-phase">' + esc(t.Plan.Phase + ' · ' + s) + '</small>' : '') +
+                  '<small>' +
                   esc(nameOf(t.Assignee)) +
                   (t.AutomationNotice ? ' · ⚑ ' + esc(t.AutomationNotice) : '') +
                   (t.Verification && office.Guardrails?.verifyCommand
@@ -1894,6 +1900,61 @@ function render() {
     };
   }
 }
+// Stored delivery phases in order, with the label used in the task editor.
+const phaseLabels = new Map([
+  ['Analysis', 'Analysis'],
+  ['Design', 'Design'],
+  ['Code', 'Code'],
+  ['Tests', 'Unit tests and fixes'],
+  ['QA', 'QA/UAT'],
+  ['Release', 'Release'],
+]);
+const phaseOptions = (phases) => [['', 'Not set'], ...phases.map((p) => [p, phaseLabels.get(p) || p])];
+function planFields(plan) {
+  const phases = plan?.Phases || [];
+  return '<details class="delivery-plan"' +
+    (plan && !matchMedia('(max-width: 720px)').matches ? ' open' : '') +
+    '><summary>Delivery plan · <span class="plan-heading">' +
+    esc(plan ? plan.Phase || 'Not set' : 'None') + '</span></summary>' +
+    area('Outcome', 'Expected outcome', plan?.Outcome) +
+    area('Criteria', 'Acceptance criteria (one per line)', plan?.Criteria.join('\n')) +
+    '<fieldset class="plan-phases"><legend>Applicable phases</legend>' +
+    [...phaseLabels].map(([phase, label]) =>
+      '<label class="rule-check"><input type="checkbox" name="Phase-' + phase + '" value="' + phase + '"' +
+      (phases.includes(phase) ? ' checked' : '') + '>' + label + '</label>').join('') +
+    '</fieldset>' +
+    select('Phase', 'Current phase', phaseOptions(phases), plan?.Phase || '') +
+    '<p class="plan-note" role="status"></p></details>';
+}
+function planValue(v) {
+  return {
+    Outcome: v.Outcome,
+    Criteria: v.Criteria.split('\n'),
+    Phases: [...phaseLabels.keys()].filter((phase) => v['Phase-' + phase]),
+    Phase: v.Phase,
+  };
+}
+function bindPlan() {
+  const section = $('#fields .delivery-plan'),
+    current = section.querySelector('[name="Phase"]'),
+    note = section.querySelector('.plan-note');
+  section.oninput = (e) => {
+    const phases = [...section.querySelectorAll('.plan-phases input')].filter((box) => box.checked).map((box) => box.value);
+    // The notice describes only the latest phase change.
+    if (e.target === current || e.target.type === 'checkbox') note.textContent = '';
+    if (e.target.type === 'checkbox') {
+      const removed = current.value && !phases.includes(current.value) ? current.value : '';
+      current.innerHTML = optionList(phaseOptions(phases), removed ? '' : current.value);
+      if (removed) {
+        note.textContent = 'Current phase was reset to Not set because ' + phaseLabels.get(removed) + ' is no longer applicable.';
+        // Scroll without moving focus from the checkbox.
+        note.scrollIntoView({ block: 'nearest' });
+      }
+    }
+    const planned = phases.length || [...section.querySelectorAll('textarea')].some((box) => box.value.trim());
+    section.querySelector('.plan-heading').textContent = current.value || (planned ? 'Not set' : 'None');
+  };
+}
 function editTask(t = { Status: 'To-Do' }) {
   const rev = office.Revision,
     id = office.ID;
@@ -1905,6 +1966,13 @@ function editTask(t = { Status: 'To-Do' }) {
       ['Status', t.Status],
       ['Assigned agent', assignee?.Name || 'Unassigned'],
     ];
+    if (t.Plan)
+      details.push(
+        ['Expected outcome', t.Plan.Outcome || 'Not set'],
+        ['Acceptance criteria', t.Plan.Criteria.map((c) => '• ' + c).join('\n') || 'Not set'],
+        ['Applicable phases', t.Plan.Phases.map((p) => phaseLabels.get(p) || p).join(', ') || 'Not set'],
+        ['Last phase', phaseLabels.get(t.Plan.Phase) || 'Not set'],
+      );
     dialog('Task details', '<dl class="task-details">' + details.map(([label, value]) =>
       '<dt>' + label + '</dt><dd>' + esc(value) + '</dd>').join('') + '</dl>', 'Close', () => {});
     return;
@@ -1924,10 +1992,14 @@ function editTask(t = { Status: 'To-Do' }) {
         'Assigned agent',
         [['', 'Unassigned'], ...office.Agents.map((a) => [a.ID, a.Name])],
         t.Assignee,
-      ),
+      ) +
+      planFields(t.Plan),
     'Save task',
-    (v) => change({ Action: 'task', OfficeID: id, Revision: rev, Task: { ...v, ID: t.ID || '' } }),
+    (v) => change({ Action: 'task', OfficeID: id, Revision: rev, Task: {
+      ID: t.ID || '', Title: v.Title, Brief: v.Brief, Status: v.Status, Assignee: v.Assignee, Plan: planValue(v),
+    } }),
   );
+  bindPlan();
   if (t.ID) {
     $('#cancel-task').hidden = false;
     $('#cancel-task').onclick = () => {

@@ -479,6 +479,7 @@ main:has(.board) > header, .wrap:has(> .board) > .title { flex: none; }
   color: #6b786e;
   margin-top: 8px;
 }
+.task .task-phase { font-weight: 650; }
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
@@ -836,6 +837,19 @@ dialog textarea {
 #fields .setup-back { margin: 14px 0 4px; }
 #fields h3 { margin: 22px 0 8px; }
 .floor-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+#fields .delivery-plan { border-top: 1px solid var(--line); padding-top: 12px; }
+.delivery-plan summary { font-size: 13px; font-weight: 600; }
+.delivery-plan summary:focus-visible { outline: 3px solid #7aab51; outline-offset: 2px; }
+.plan-phases { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; padding: 4px 12px; }
+.plan-phases legend { padding: 0 4px; font-size: 13px; font-weight: 600; }
+#fields .plan-phases .rule-check { margin: 5px 0; font-weight: 450; cursor: pointer; }
+.plan-note { margin: 0; scroll-margin: 12px; font-size: 13px; color: #52655c; }
+@media (max-width: 720px) {
+  .delivery-plan summary { padding: 12px 0; }
+  .plan-phases { grid-template-columns: minmax(0, 1fr); }
+  #fields .plan-phases .rule-check { min-height: 44px; margin: 0; }
+}
 
 dialog:has(.rule-editor) { width: min(520px, 94vw); }
 .rule-editor [hidden] { display: none !important; }

@@ -2925,3 +2925,263 @@ test('the compaction preview skips sessions that cannot be compacted', (t) => {
   lead.Engine = 'Antigravity';
   assert.match(host.preview(o.ID, rule).message, /No eligible session/);
 });
+
+const samplePlan = { Outcome: 'Focus stays visible', Criteria: ['Tab moves focus', 'Escape closes'],
+  Phases: ['Code', 'QA', 'Release'], Phase: 'QA' };
+function planOffice(t, runner = async () => '{"Reply":"Reviewed."}') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-plan-'));
+  const hosts = [];
+  const open = () => { const host = makeOffices(dir, dir, runner); hosts.push(host); return host; };
+  t.after(() => { hosts.forEach(h => h.stop()); fs.rmSync(dir, { recursive: true, force: true }); });
+  const host = open(), o = host.list[0];
+  return { dir, host, o, open,
+    save: Task => host.change({ Action: 'task', OfficeID: o.ID, Revision: o.Revision, Task }),
+    drain: async () => {
+      for (let n = 0; n < 400 && (o.Running || o.Queue.length); n++) await new Promise(r => setTimeout(r, 5));
+      assert.ok(!o.Running && !o.Queue.length, 'the office finished its queue');
+    } };
+}
+
+test('a delivery plan survives a restart and reaches a second client', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-plan-api-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const runner = async () => '{"Reply":"Reviewed."}';
+  let h = await startHost({ dir, root: dir, port: 0 }, runner);
+  t.after(() => h.close());
+  const connect = async () => {
+    const url = new URL(h.url), headers = { Authorization: 'Bearer ' + url.hash.slice(9), 'Content-Type': 'application/json' };
+    return (route, data) => fetch(url.origin + '/api/' + route,
+      { method: data ? 'POST' : 'GET', headers, body: data && JSON.stringify(data) });
+  };
+  let call = await connect();
+  let [o] = await (await call('change', { Action: 'office', Name: 'Test office', Root: dir,
+    Lead: { Name: 'Orchestrator', Engine: 'Custom', Command: process.execPath } })).json();
+  // The second client is already up to date before the plan is saved.
+  const { Cursor } = await (await call('state?since=none:0')).json();
+  const saved = await call('change', { Action: 'task', OfficeID: o.ID, Revision: o.Revision,
+    Task: { Title: 'Fix focus', Brief: 'Keep it visible', Status: 'In-Progress', Assignee: '', Plan: samplePlan } });
+  assert.equal(saved.status, 200);
+  const update = await (await call('state?since=' + encodeURIComponent(Cursor))).json();
+  assert.deepEqual(update.Offices[0].TaskChanges.map(v => v.Plan), [samplePlan]);
+  for (let n = 0; n < 200; n++) {
+    [o] = await (await call('state')).json();
+    if (!o.Running && !o.Queue.length) break;
+    await new Promise(r => setTimeout(r, 10));
+  }
+  h.close();
+  fs.rmSync(path.join(dir, 'host.lock'));
+  h = await startHost({ dir, root: dir, port: 0 }, runner);
+  call = await connect();
+  [o] = await (await call('state')).json();
+  assert.deepEqual(o.Tasks[0].Plan, samplePlan);
+  assert.equal(o.Tasks[0].Status, 'In-Progress');
+});
+
+test('a task without a plan gains no field on load, an untouched save or a restart', async (t) => {
+  const { dir, host, o, open, save, drain } = planOffice(t);
+  save({ Title: 'Plain', Brief: 'Do it', Status: 'To-Do', Assignee: '' });
+  await drain();
+  // The editor always submits its plan fields, empty when unused.
+  save({ ...o.Tasks[0], Plan: { Outcome: ' ', Criteria: [''], Phases: [], Phase: '' } });
+  await drain();
+  assert.ok(!('Plan' in o.Tasks[0]));
+  const before = JSON.stringify(o.Tasks);
+  host.stop();
+  const again = open();
+  assert.equal(JSON.stringify(again.list[0].Tasks), before);
+  const stored = JSON.parse(fs.readFileSync(path.join(dir, 'offices.json'), 'utf8'));
+  assert.ok(!('Plan' in stored[0].Tasks[0]));
+  assert.ok(o.Inbox.some(m => m.Text === 'Plain · To-Do'));
+});
+
+test('plan values are validated, normalized and merged field by field', async (t) => {
+  const { o, save, drain } = planOffice(t);
+  const task = { Title: 'Fix focus', Brief: 'Keep it visible', Status: 'To-Do', Assignee: '' };
+  for (const [Plan, message] of [
+    [{ Phases: ['Deploy'] }, /Choose applicable phases from: Analysis, Design, Code, Tests, QA, Release/],
+    [{ Phases: 'QA' }, /list of phase names/], [{ Phases: [1] }, /list of phase names/],
+    [{ Criteria: 'one' }, /list of text/], [{ Criteria: [null] }, /list of text/],
+    [{ Outcome: 5 }, /must be text/], [{ Phase: null }, /must be text/],
+    [null, /must be an object/], [[], /must be an object/], ['QA', /must be an object/],
+    [{ Phases: ['Code'], Phase: 'QA' }, /^Error: Choose a current phase from the applicable phases\.$/],
+    [{ Phase: 'QA' }, /Choose a current phase from the applicable phases\./],
+  ]) assert.throws(() => save({ ...task, Plan }), message);
+  assert.equal(o.Tasks.length, 0);
+  save({ ...task, Plan: { Outcome: ' Visible\r\nfocus ', Criteria: [' one ', '', '  ', 'two\nlines'],
+    Phases: ['Release', ' QA', 'Code', 'QA'], Phase: ' QA ' } });
+  await drain();
+  const plan = { Outcome: 'Visible\nfocus', Criteria: ['one', 'two lines'], Phases: ['Code', 'QA', 'Release'], Phase: 'QA' };
+  assert.deepEqual(o.Tasks[0].Plan, plan);
+  const change = async (fields) => { save({ ...task, ID: o.Tasks[0].ID, ...fields }); await drain(); return o.Tasks[0]; };
+  assert.deepEqual((await change({})).Plan, plan);
+  // Any applicable phase can follow any other, and neither phase nor status moves the other.
+  assert.deepEqual((await change({ Plan: { Phase: 'Code' } })).Plan, { ...plan, Phase: 'Code' });
+  assert.equal(o.Tasks[0].Status, 'To-Do');
+  assert.equal((await change({ Status: 'Blocked' })).Plan.Phase, 'Code');
+  assert.throws(() => save({ ...o.Tasks[0], Plan: { Phases: ['QA'] } }), /applicable phases/);
+  assert.equal((await change({ Plan: { Phase: '' } })).Plan.Phase, '');
+  assert.ok(!('Plan' in await change({ Plan: { Outcome: '', Criteria: [], Phases: [] } })));
+});
+
+test('the orchestrator keeps, advances and corrects a plan without blocking the task', async (t) => {
+  const replies = [], corrections = [];
+  let prompt = '';
+  const { o, save, drain } = planOffice(t, async (agent, cwd, text) => {
+    prompt = text;
+    const { trigger } = JSON.parse(text.slice(text.indexOf('\n{') + 1));
+    if (trigger.Correction) corrections.push(trigger.Correction);
+    return JSON.stringify(replies.shift() || { Reply: 'Reviewed.' });
+  });
+  save({ Title: 'Fix focus', Brief: 'Keep it visible', Status: 'In-Progress', Assignee: '', Plan: samplePlan });
+  await drain();
+  assert.match(prompt, /Valid phases: Analysis, Design, Code, Tests, QA, Release/);
+  const { ID } = o.Tasks[0], task = { ID, Title: 'Fix focus', Brief: 'Keep it visible', Status: 'In-Progress' };
+  const ask = async (...values) => {
+    replies.push(...values);
+    save({ ...o.Tasks[0] });
+    await drain();
+  };
+  await ask({ Task: task });
+  assert.deepEqual(o.Tasks[0].Plan, samplePlan);
+  await ask({ Task: { ...task, Plan: { Phase: 'Release' } } });
+  assert.deepEqual(o.Tasks[0].Plan, { ...samplePlan, Phase: 'Release' });
+  assert.ok(o.Inbox.some(m => m.To === 'Board' && m.Text === 'Fix focus · Release · In-Progress'));
+  assert.equal(corrections.length, 0);
+  await ask({ Task: { ...task, Plan: { Phase: 'Design' } } }, { Task: { ...task, Plan: { Phase: 'Code' } } });
+  assert.deepEqual(corrections, ['Choose a current phase from the applicable phases.']);
+  assert.equal(o.Tasks[0].Plan.Phase, 'Code');
+  assert.equal(o.Tasks[0].Status, 'In-Progress');
+  assert.ok(!o.Agents[0].LastError);
+});
+
+test('a plan can be edited during a blocking question while status and assignee stay the same', async (t) => {
+  const { host, o, save, drain } = planOffice(t);
+  save({ Title: 'Fix focus', Brief: '', Status: 'Needs-Input', Assignee: o.Lead, Plan: samplePlan });
+  await drain();
+  host.stop();
+  o.Questions.push({ ID: 'q', TaskID: o.Tasks[0].ID, AgentID: o.Lead, blocking: true, State: 'open', items: [] });
+  save({ ...o.Tasks[0], Plan: { Phase: 'Code' } });
+  assert.equal(o.Tasks[0].Plan.Phase, 'Code');
+  assert.equal(o.Questions[0].State, 'open');
+  for (const change of [{ Status: 'In-Progress' }, { Assignee: '' }])
+    assert.throws(() => save({ ...o.Tasks[0], ...change, Plan: { Phase: 'QA' } }), /outstanding question/);
+  assert.equal(o.Tasks[0].Plan.Phase, 'Code');
+});
+
+test('a Done task keeps its phase and stays read-only for the operator', async (t) => {
+  const { o, save, drain } = planOffice(t);
+  save({ Title: 'Fix focus', Brief: '', Status: 'In-Progress', Assignee: '', Plan: samplePlan });
+  await drain();
+  save({ ...o.Tasks[0], Status: 'Done' });
+  await drain();
+  assert.equal(o.Tasks[0].Status, 'Done');
+  assert.deepEqual(o.Tasks[0].Plan, samplePlan);
+  assert.throws(() => save({ ...o.Tasks[0], Plan: { Phase: 'Release' } }), /read-only/);
+  assert.equal(o.Tasks[0].Plan.Phase, 'QA');
+});
+
+test('a worker receives the plan with its brief, and an unplanned dispatch is unchanged', async (t) => {
+  for (const [Plan, extra] of [
+    [undefined, ''],
+    [samplePlan, '\n\nDelivery plan\nExpected outcome: Focus stays visible\nAcceptance criteria:\n' +
+      '- Tab moves focus\n- Escape closes\nCurrent phase: QA'],
+  ]) {
+    let sent = '', dispatched = false;
+    const { o, host, drain } = planOffice(t, async (agent, cwd, prompt, work) => {
+      if (work) { sent = prompt; return 'Finished.'; }
+      if (dispatched) return '{"Reply":"Reviewed."}';
+      dispatched = true;
+      return JSON.stringify({ Dispatch: true,
+        Task: { Title: 'Fix focus', Brief: 'Keep it visible', Assignee: o.Agents[1].ID, Plan } });
+    });
+    host.change({ Action: 'agent', OfficeID: o.ID, Revision: o.Revision, Agent: { Engine: 'Codex', Name: 'Builder' } });
+    host.change({ Action: 'message', OfficeID: o.ID, Text: 'Start' });
+    await drain();
+    assert.equal(sent.slice(sent.indexOf('\n') + 1), 'Fix focus\nKeep it visible' + extra);
+    assert.equal(o.Tasks[0].Brief, 'Keep it visible');
+  }
+});
+
+test('changing an existing outcome or criteria records the old and new text', async (t) => {
+  let reply;
+  const { o, save, drain } = planOffice(t, async () => {
+    const next = reply; reply = undefined;
+    return JSON.stringify(next || { Reply: 'Reviewed.' });
+  });
+  const changes = () => o.Inbox.filter(m => / changed: Fix focus/.test(m.Text)).map(m => [m.From, m.Text]);
+  save({ Title: 'Fix focus', Brief: '', Status: 'To-Do', Assignee: '', Plan: samplePlan });
+  await drain();
+  save({ ...o.Tasks[0], Plan: { Phase: 'Code' } });
+  await drain();
+  assert.deepEqual(changes(), [], 'a new plan and a phase change are not text changes');
+  reply = { Task: { ...o.Tasks[0], Plan: { Criteria: [] } } };
+  save({ ...o.Tasks[0], Plan: { Outcome: 'Focus is obvious' } });
+  await drain();
+  assert.deepEqual(changes(), [
+    ['You', 'Expected outcome changed: Fix focus\n\nPrevious:\nFocus stays visible\n\nNew:\nFocus is obvious'],
+    ['Orchestrator', 'Acceptance criteria changed: Fix focus\n\nPrevious:\n- Tab moves focus\n- Escape closes\n\nNew:\nNone'],
+  ]);
+});
+
+test('the task editor resets a removed current phase and escapes plan text', async () => {
+  const vm = require('node:vm');
+  const nodes = {}, node = () => ({ innerHTML: '', textContent: '', showModal() {}, close() {} });
+  let phone = false;
+  const ctx = { URLSearchParams, location: { hash: '' }, localStorage: { getItem: () => null },
+    matchMedia: () => ({ matches: phone }),
+    document: { querySelector: s => (nodes[s] ??= node()), addEventListener() {} },
+    fetch: () => new Promise(() => {}), setInterval() {} };
+  const boxes = ['Code', 'QA'].map(value => ({ type: 'checkbox', value, checked: true }));
+  const current = { value: 'QA', set innerHTML(html) {
+    this.html = html;
+    this.value = /value="([^"]*)" selected/.exec(html)?.[1] ?? '';
+  } };
+  let revealed = 0;
+  const note = { scrollIntoView: () => revealed++ }, heading = {};
+  nodes['#fields .delivery-plan'] = {
+    querySelector: s => ({ '[name="Phase"]': current, '.plan-note': note, '.plan-heading': heading })[s],
+    querySelectorAll: s => s === 'textarea' ? [{ value: '' }] : boxes };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8'), ctx);
+  vm.runInNewContext("office={ID:'o',Revision:3,Agents:[],Tasks:[]}; change=async v=>{globalThis.sent=v}", ctx);
+  const attack = '</textarea><img src=x onerror=alert(1)>';
+  const task = { ID: 't', Title: 'Fix', Brief: '', Status: 'To-Do', Assignee: '',
+    Plan: { Outcome: attack, Criteria: [attack], Phases: ['Code', 'QA'], Phase: 'QA' } };
+  ctx.editTask(task);
+  const html = nodes['#fields'].innerHTML;
+  assert.ok(!html.includes('<img'));
+  assert.equal(html.split('&lt;/textarea&gt;&lt;img').length, 3);
+  assert.match(html, /<details class="delivery-plan" open>.*Delivery plan · <span class="plan-heading">QA</);
+  assert.match(html, /<option value="QA" selected>QA\/UAT<\/option><\/select>/);
+  const section = nodes['#fields .delivery-plan'];
+  boxes[0].checked = false;
+  section.oninput({ target: boxes[0] });
+  assert.equal(current.value, 'QA');
+  assert.ok(!note.textContent);
+  boxes[1].checked = false;
+  section.oninput({ target: boxes[1] });
+  assert.equal(current.value, '');
+  assert.equal(note.textContent, 'Current phase was reset to Not set because QA/UAT is no longer applicable.');
+  assert.equal(revealed, 1);
+  assert.equal(heading.textContent, 'None');
+  // Checking the phase again clears the notice and leaves the current phase unset.
+  boxes[1].checked = true;
+  section.oninput({ target: boxes[1] });
+  assert.equal(note.textContent, '');
+  assert.equal(current.value, '');
+  assert.equal(revealed, 1);
+  await vm.runInNewContext("modalAction({Title:'Fix',Brief:'',Status:'To-Do',Assignee:'',Outcome:'Works',Criteria:'a\\nb'," +
+    "'Phase-Code':'Code','Phase-QA':'QA',Phase:'QA'})", ctx);
+  assert.equal(JSON.stringify(ctx.sent.Task), JSON.stringify({ ID: 't', Title: 'Fix', Brief: '', Status: 'To-Do', Assignee: '',
+    Plan: { Outcome: 'Works', Criteria: ['a', 'b'], Phases: ['Code', 'QA'], Phase: 'QA' } }));
+  phone = true;
+  ctx.editTask(task);
+  assert.match(nodes['#fields'].innerHTML, /<details class="delivery-plan">/);
+  phone = false;
+  ctx.editTask();
+  assert.match(nodes['#fields'].innerHTML, /<details class="delivery-plan"><summary>Delivery plan · <span class="plan-heading">None</);
+  ctx.editTask({ ...task, Status: 'Done' });
+  assert.ok(!nodes['#fields'].innerHTML.includes('<img'));
+  assert.match(nodes['#fields'].innerHTML, /<dt>Last phase<\/dt><dd>QA\/UAT<\/dd>/);
+  ctx.editTask({ ...task, Status: 'Done', Plan: undefined });
+  assert.doesNotMatch(nodes['#fields'].innerHTML, /Last phase|Expected outcome/);
+});

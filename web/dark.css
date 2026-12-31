@@ -33,7 +33,7 @@
   .column h2 span, .task small, .card dt, .event time, .event small, .empty,
   .pr-filter-summary, .pr-filter-popup label, .pr-results small, .pager,
   .pr-branch-arrow, .roster-who > span, .roster-note, .roster-context,
-  .rule-settings p, .rule-settings small, .task-details dt) {
+  .rule-settings p, .rule-settings small, .task-details dt, .plan-note) {
   color: var(--app-muted);
 }
 :root[data-theme="dark"] header b { color: #879d90; }
