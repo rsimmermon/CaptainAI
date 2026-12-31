@@ -1150,7 +1150,7 @@ function composer() {
   const running = office.Running;
   const stop = running && running.Kind !== 'compact'
     ? '<button type="button" class="stop-turn" data-stop="' + esc(running.RunID) +
-      '" title="End this turn and the commands it started">Stop ' + esc(nameOf(running.AgentID)) + '</button>'
+      '" title="End this turn and the commands it is running">Stop ' + esc(nameOf(running.AgentID)) + '</button>'
     : '';
   const composerLabel = steerRun ? 'Guide the active turn' :
     a.ID === office.Lead

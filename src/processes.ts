@@ -23,8 +23,18 @@ function killDescendants(pid: number) {
   }
 }
 
-// A stopped turn takes the commands it started with it. Other shutdowns end only the CLI.
+// A stopped turn takes the commands it is running with it. Other shutdowns end only the CLI.
 export function endProcess(child: ChildProcess, signal?: AbortSignal) {
-  if (signal?.reason === stoppedByOperator && child.pid && child.exitCode === null) killDescendants(child.pid);
-  child.kill();
+  if (signal?.reason !== stoppedByOperator) return void child.kill();
+  const running = child.exitCode === null && child.signalCode === null;
+  if (running && child.pid) killDescendants(child.pid);
+  child.kill('SIGKILL');
+  // A program left in the background can hold the CLI's output open, and the turn ends only once
+  // that output closes.
+  const release = () => setTimeout(() => {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  }, 1000);
+  if (running) child.once('exit', release);
+  else release();
 }

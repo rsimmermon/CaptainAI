@@ -3445,3 +3445,104 @@ test('a stopped turn ends the commands its CLI started', async (t) => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// An office whose orchestrator hires one worker, whose turns last until stopped.
+const stoppable = (t, extra = {}) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-halt-'));
+  const worker = (agent, cwd, prompt, isWorker, usage, signal) => {
+    if (!isWorker)
+      return Promise.resolve(JSON.stringify({ Hire: { Name: 'Wes' }, Dispatch: true,
+        Task: { Title: 'Long job', Brief: 'Work', Assignee: 'Wes', Status: 'To-Do' }, ...extra }));
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(Error('ended')), { once: true }));
+  };
+  const host = makeOffices(dir, dir, worker);
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const o = host.list[0];
+  const start = async () => {
+    host.change({ Action: 'message', OfficeID: o.ID, Text: 'Go' });
+    await waitFor(() => o.Running?.Kind === 'work', 'the worker');
+  };
+  return { dir, host, o, start, worker };
+};
+
+test('a stopped task loses its old verification and is left alone by the heartbeat', async (t) => {
+  const { host, o, start } = stoppable(t);
+  await start();
+  o.Tasks[0].Verification = { ok: true, at: new Date().toISOString(), summary: 'Exit code 0.' };
+  host.change({ Action: 'stop', OfficeID: o.ID, RunID: o.Running.RunID });
+  await waitFor(() => !o.Running, 'the stop');
+  assert.equal(o.Tasks[0].Stopped, true);
+  assert.equal(o.Tasks[0].Verification.ok, false);
+  const rule = o.Automations.find(r => r.When === 'heartbeat');
+  assert.match(host.heartbeatReason(o, rule, Date.now() + 86400000), /no outstanding work/);
+});
+
+test('a restart while a turn is stopping does not resume it', async (t) => {
+  const { dir, host, o, start, worker } = stoppable(t);
+  o.Guardrails = { ...require('../dist/guardrails').defaultGuardrails, interrupted: 'resume' };
+  await start();
+  host.change({ Action: 'stop', OfficeID: o.ID, RunID: o.Running.RunID });
+  // Closed before the aborted turn has settled.
+  host.stop();
+  const reopened = makeOffices(dir, dir, worker);
+  t.after(() => reopened.stop());
+  const again = reopened.list[0];
+  assert.equal(again.Running, null);
+  assert.equal(again.Queue.length, 0);
+  assert.equal(again.Tasks[0].Stopped, true);
+  assert.match(again.Inbox.at(-1).Text, /You stopped Wes/);
+});
+
+test('stopping a turn that was using an answer leaves a question to reply to', async (t) => {
+  const { host, o, start } = stoppable(t);
+  await start();
+  o.Questions.push({ ID: 'q', TaskID: o.Tasks[0].ID, State: 'answered', Delivery: 'running', items: [] });
+  o.Running.DeliveryIDs = ['q'];
+  host.halt(o, o.Running);
+  assert.equal(o.Questions[0].Delivery, 'cancelled');
+  assert.ok(o.Questions.some(q => q.State === 'open' && q.TaskID === o.Tasks[0].ID));
+});
+
+test('a hire that names an existing agent on another engine is corrected', async (t) => {
+  const { host, o, start } = stoppable(t);
+  await start();
+  const lead = o.Agents[0], job = { Kind: 'review', AgentID: lead.ID, Brief: 'x', TaskID: '', Depth: 0 };
+  assert.equal(host.decide(o, lead, job, JSON.stringify({ Hire: { Name: 'Wes', Engine: 'Antigravity' }, Reply: 'ok' })), false);
+  assert.match(o.Queue[0].Correction, /Wes already exists on Codex/);
+});
+
+test('stop ends a turn even when a background program holds its output open', async (t) => {
+  const { antigravityTurn } = require('../dist/antigravity');
+  const { runAgent } = require('../dist/runner');
+  const { stoppedByOperator } = require('../dist/processes');
+  const engines = {
+    custom: (cli, dir, signal) => runAgent({ Name: 'C', Engine: 'Custom', Command: process.execPath, Args: [cli],
+      Model: '', Effort: '' }, dir, 'go', true, () => {}, signal, () => {}),
+    antigravity: (cli, dir, signal) => antigravityTurn('A', process.execPath, [cli], dir, 'go', true, undefined,
+      signal, { usage() {}, activity() {} }),
+  };
+  for (const [name, start] of Object.entries(engines)) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-orphan-'));
+    const pidFile = path.join(dir, 'orphan.pid'), cli = path.join(dir, 'cli.js'), launcher = path.join(dir, 'launch.js');
+    // The launcher exits at once, so nothing links the program it leaves behind to the CLI.
+    fs.writeFileSync(launcher, 'const c = require("child_process").spawn(process.execPath,' +
+      ' ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: ["ignore", 1, 2] });' +
+      'require("fs").writeFileSync(' + JSON.stringify(pidFile) + ', String(c.pid)); c.unref();');
+    fs.writeFileSync(cli, 'require("child_process").spawnSync(process.execPath, [' + JSON.stringify(launcher) +
+      '], { stdio: "inherit" }); setInterval(() => {}, 1000);');
+    const controller = new AbortController();
+    let settled = false;
+    start(cli, dir, controller.signal).catch(() => {}).finally(() => { settled = true; });
+    await waitFor(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8'), name + ' orphan');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const orphan = Number(fs.readFileSync(pidFile, 'utf8'));
+    try {
+      controller.abort(stoppedByOperator);
+      await waitFor(() => settled, name + ' turn to end');
+    } finally {
+      try { process.kill(orphan); } catch { /* It already exited. */ }
+      await new Promise(resolve => setTimeout(resolve, 300));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

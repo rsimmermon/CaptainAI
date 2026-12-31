@@ -112,7 +112,7 @@ export function launchPreview(agent: LaunchSettings, cwd: string, worker: boolea
 
 // Claude's own advice is to run /login, which only works inside its terminal app.
 export function signInError(error: unknown, cli = launcher('Claude'), platform = process.platform) {
-  if (!(error instanceof Error) || !/not logged in|please run \/login/i.test(error.message)) return error;
+  if (!(error instanceof Error) || !/not logged in\b|please run \/login/i.test(error.message)) return error;
   const words = cli ? [cli.executable, ...cli.args] : ['claude'];
   const command = (platform === 'win32' ? '& ' : '') + words.map((word) => '"' + word + '"').join(' ');
   return Error('Claude Code is not signed in on the office host. In a terminal on that computer, run ' +
