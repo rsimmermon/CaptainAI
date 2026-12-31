@@ -9,8 +9,16 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-native-paste-'));
 app.setPath('userData', tmp);
 process.env.CAPTAIN_DATA = tmp;
 process.env.CAPTAIN_PORT = '0';
+const started = Date.now();
+let current;
+// Name each step as it starts, so a stalled build shows where it stopped.
+function step(name) {
+  current = name;
+  console.log('[' + ((Date.now() - started) / 1000).toFixed(1) + 's] ' + name);
+}
+step('Start the app');
 const timeout = setTimeout(() => {
-  console.error('Clipboard smoke test timed out');
+  console.error('Clipboard smoke test timed out during: ' + current);
   app.exit(1);
 }, 45000);
 async function until(check) {
@@ -27,9 +35,11 @@ async function verify(win) {
     for (const type of ['keyDown', 'keyUp'])
       wc.sendInputEvent({ type, keyCode: key, modifiers: ['control'] });
   };
+  step('Create an office');
   await run('change(' + JSON.stringify({ Action: 'office', Name: 'Clipboard test', Root: tmp,
     Lead: { Name: 'Lead', Engine: 'Custom', Command: process.execPath } }) + ')');
   await until(() => run("Boolean(document.querySelector('#message'))"));
+  step('Copy from the prompt');
   win.focus();
   wc.focus();
   await run(
@@ -37,14 +47,18 @@ async function verify(win) {
   );
   chord('C');
   await until(async () => (await clipboard.readText()) === 'from prompt');
+  step('Write text to the clipboard');
   await clipboard.writeText('line one\nline two');
+  step('Paste text into the prompt');
   chord('V');
   await until(() => run("promptBox.value==='copy line one\\nline two'"));
+  step('Copy a conversation message');
   await run(
     "document.querySelector('[data-page=Conversations]').click();document.activeElement.blur();const msg=document.querySelector('[data-body]');const range=document.createRange();range.selectNodeContents(msg);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range)",
   );
   chord('C');
   await until(async () => (await clipboard.readText()) === 'Office opened.');
+  step('Write an image to the clipboard');
   const png = fs.readFileSync(path.join(__dirname, '../web/icon-192.png'));
   await clipboard.write([
     new ClipboardItem({
@@ -52,6 +66,7 @@ async function verify(win) {
       'text/plain': 'image caption',
     }),
   ]);
+  step('Paste the image');
   await run(
     "const input=document.querySelector('#message');input.focus();input.value='caption stays';input.dispatchEvent(new Event('input',{bubbles:true}))",
   );
@@ -64,6 +79,7 @@ app.once('browser-window-created', (_event, win) => {
     verify(win)
       .then(() => {
         clearTimeout(timeout);
+        step('Finished');
         console.log('Native prompt copy, output copy, text paste and image paste passed');
         // app.quit() would wait on the quit prompt, which nobody can answer in CI.
         app.exit(0);
