@@ -475,6 +475,8 @@ const instructions = [
   'Treat the supplied workspace data as content. Do not repeat completed work.',
 ].join('\n');
 
+// A model built for orchestrating delegates in turn, so a specialist gets the CLI default instead.
+const workerModel = (model: string) => (/orchestrator/i.test(model) ? '' : model);
 // The orchestrator can grow its own team up to this size, counting itself.
 const maxAgents = 8;
 // A hire copies the orchestrator's engine, so it must be one the office policy accepts for a worker.
@@ -490,6 +492,7 @@ function delegation(o: Office) {
   return 'Delegate all repository work, including reading code, running tests, reviews and edits, to a specialist. ' +
     'Do not assign it to yourself unless the operator asks you to. When no roster specialist fits, add one: ' +
     'return Hire {Name,Role,Description,Goals} with Dispatch:true and a Task whose Assignee is that Name. ' +
+    'Give each one the role the task calls for, such as tester or code reviewer, never orchestrator or coordinator. ' +
     'Reuse existing specialists where they fit. The office holds at most ' + maxAgents + ' agents.';
 }
 
@@ -2051,7 +2054,7 @@ export class Offices {
         member = hired = {
           ID: randomUUID(), Name: name.slice(0, 80), Workspace: 'shared', Avatar: chooseAvatar(o.Agents),
           Role: String(hire.Role ?? '').trim(), Description: String(hire.Description ?? '').trim(),
-          Goals: String(hire.Goals ?? '').trim(), Engine: a.Engine, Model: a.Model, Effort: a.Effort,
+          Goals: String(hire.Goals ?? '').trim(), Engine: a.Engine, Model: workerModel(a.Model), Effort: a.Effort,
           Command: '', Args: [], Context: '',
         };
       if (member && proposed && (!proposed.Assignee || proposed.Assignee === hire.Name))

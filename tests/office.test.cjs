@@ -2788,3 +2788,23 @@ test('the orchestrator adds a specialist and hands the work to it', async (t) =>
   assert.deepEqual(workers, ['Tess']);
   assert.equal(o.Tasks[0].Assignee, o.Agents[1].ID);
 });
+
+test('a specialist hired by an orchestrator model does not run on that model', async (t) => {
+  for (const [lead, expected] of [['gemini-pro-orchestrator-neon', ''], ['gemini-4-neon-medium', 'gemini-4-neon-medium']]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-hire-model-'));
+    let turns = 0;
+    const host = makeOffices(dir, dir, async (agent, cwd, prompt, worker) => {
+      if (worker) return 'Reviewed.';
+      return ++turns === 1
+        ? JSON.stringify({ Hire: { Name: 'Rae', Role: 'Code reviewer' },
+            Task: { Title: 'Review', Brief: 'Review it', Assignee: 'Rae' }, Dispatch: true })
+        : '{"Reply":"Done."}';
+    });
+    t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+    const o = host.list[0];
+    o.Agents[0].Model = lead;
+    host.change({ Action: 'message', OfficeID: o.ID, Text: 'Review the code' });
+    for (let n = 0; n < 200 && (o.Running || o.Queue.length); n++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(o.Agents[1].Model, expected);
+  }
+});
