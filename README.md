@@ -30,7 +30,11 @@ One window holds every office. The **Offices** list at the bottom of the navigat
 
 - **Home** shows an empty floor and a composer for the orchestrator.
 - **Version Control** pages through the office repository's pull requests and shows the GitHub account used by the host. Each row shows colored repository labels after the title, relative opened time, and source and target branch chips. Use **Filters** to choose state, author (a GitHub username or `@me`), and draft status. The pager shows the matching count and offers 25, 50, 100, or 300 rows per page. Select a title to open the PR, or use **Refresh** to reload the list. Install GitHub CLI on the host and sign in with `gh auth login`. Filtered searches use GitHub search, which limits navigation to the first 1,000 matches; the list reports that limit if you request a page beyond it.
-- **Tasks** organizes cards into To-Do, In-Progress, Blocked, Needs-Input and Done. Open a card to edit its brief, status or assignee.
+- **Tasks** organizes cards into To-Do, In-Progress, Blocked, Needs-Input and Done. Open a card to edit its brief, status, assignee or delivery plan.
+  - A **Delivery plan** is optional. It holds an expected outcome, acceptance criteria, the phases that apply (Analysis, Design, Code, Unit tests and fixes, QA/UAT, Release) and the current phase, which appears on the card. Workers receive the outcome, criteria and current phase with their assignment.
+  - Phase is separate from status: changing one never changes the other, and any applicable phase can follow any other. A Done task keeps its last phase in its details.
+  - Changes to an existing outcome or its criteria are recorded in Conversations with the old and new text.
+  - CaptainAI versions without delivery plans drop a task's plan when they save that task.
 - **Conversations** shows operator messages, handoffs, results, questions and failures in order. Linked cards open the associated task.
 - **Agents** configures each CLI, model, thinking level, role description and goals. Choose a role template to fill the description and goals, then edit either field. Both appear on the agent card and in the session. The orchestrator panel and worker cards show status and the percentage of the model context window used. Expand Agents in the navigation to search names and recent notes or open a session. A Codex or Claude agent shows Sleeping when its saved session has no live process. Opening a session window reads the office transcript without waking the agent.
 

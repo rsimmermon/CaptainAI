@@ -30,10 +30,140 @@ async function waitFor(window, expression) {
   throw Error('Timed out waiting for the renderer: ' + expression);
 }
 
+const longText = 'Keyboard focus stays visible <b>everywhere</b> ' + 'unbroken'.repeat(12);
+const plan = { Outcome: longText, Criteria: ['Tab reaches every control', 'Escape closes the dialog', longText],
+  Phases: ['Design', 'Code', 'Tests', 'QA', 'Release'], Phase: 'QA' };
+const tasks = [
+  { Title: 'Planned work', Status: 'In-Progress', Plan: plan },
+  { Title: 'Waiting on design', Status: 'Needs-Input', Plan: { ...plan, Phase: 'Design' } },
+  { Title: 'Unplanned work', Status: 'In-Progress' },
+  { Title: 'Finished with a plan', Status: 'Done', Plan: plan },
+  { Title: 'Finished without a plan', Status: 'Done' },
+];
+// Open every task state on the board and check its card, editor and details.
+async function checkTasks(window, size, theme) {
+  const run = code => window.webContents.executeJavaScript(code);
+  const check = (ok, what, detail) => {
+    if (!ok) throw Error(what + ': ' + JSON.stringify({ size, theme, detail }));
+  };
+  const shot = async name => {
+    await pause(120);
+    fs.writeFileSync(path.join(output, size + '-' + theme + '-' + name + '.png'),
+      (await window.webContents.capturePage()).toPNG());
+  };
+  const open = title => run(`[...document.querySelectorAll('.task')]
+    .find(card => card.querySelector('b').textContent === '${title}').click()`);
+  const dialogState = () => run(`(() => {
+    const dialog = document.querySelector('#dialog'), box = dialog.getBoundingClientRect();
+    const rows = [...dialog.querySelectorAll('.plan-phases label')].map(row => row.getBoundingClientRect());
+    return {
+      open: dialog.open, background: getComputedStyle(dialog).backgroundColor,
+      text: dialog.innerText, injected: !!dialog.querySelector('#fields b'),
+      fits: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+      wide: dialog.scrollWidth > dialog.clientWidth, scrolls: dialog.scrollHeight > dialog.clientHeight,
+      expanded: dialog.querySelector('.delivery-plan')?.open,
+      heading: dialog.querySelector('.delivery-plan summary')?.textContent,
+      columns: new Set(rows.map(row => row.left)).size, rowHeight: Math.min(...rows.map(row => row.height)),
+    };
+  })()`);
+  const surface = theme === 'dark' ? 'rgb(32, 42, 40)' : 'rgb(255, 255, 255)';
+  const checkDialog = (state, what) =>
+    check(state.open && state.background === surface && state.fits && !state.wide && !state.injected, what, state);
+
+  const cards = await run(`Object.fromEntries([...document.querySelectorAll('.task')].map(card =>
+    [card.querySelector('b').textContent, { phase: card.querySelector('.task-phase')?.textContent || '',
+      wide: card.scrollWidth > card.clientWidth }]))`);
+  const phases = { 'Planned work': 'QA · In-Progress', 'Waiting on design': 'Design · Needs-Input',
+    'Unplanned work': '', 'Finished with a plan': '', 'Finished without a plan': '' };
+  for (const [title, phase] of Object.entries(phases))
+    check(cards[title]?.phase === phase && !cards[title].wide, 'Task card is wrong', { title, card: cards[title] });
+  await run("document.querySelector('.task').scrollIntoView({ block: 'nearest', inline: 'center' })");
+  await shot('tasks');
+
+  await open('Unplanned work');
+  let state = await dialogState();
+  checkDialog(state, 'Unplanned editor');
+  check(!state.expanded && state.heading === 'Delivery plan · None', 'Unplanned section', state);
+  await shot('task-unplanned');
+  await run("document.querySelector('#dialog').close()");
+
+  await open('Planned work');
+  state = await dialogState();
+  checkDialog(state, 'Planned editor');
+  check(state.expanded === (size === 'desktop') && state.heading === 'Delivery plan · QA', 'Planned section', state);
+  if (size === 'phone') await shot('task-collapsed');
+  // Open the section from the keyboard when it starts closed.
+  if (!state.expanded) {
+    await run("document.querySelector('.delivery-plan summary').focus()");
+    window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+    window.webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
+    window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+    await waitFor(window, "document.querySelector('.delivery-plan').open");
+  }
+  await run("document.querySelector('#dialog').scrollTop = 0");
+  state = await dialogState();
+  checkDialog(state, 'Expanded editor');
+  check(state.columns === (size === 'phone' ? 1 : 2) && (size === 'desktop' || (state.rowHeight >= 44 && state.scrolls)),
+    'Phase rows', state);
+  await shot('task-planned');
+  // A phone user scrolls to the checkbox first; on desktop it already shows. Focus it without scrolling further.
+  if (size === 'phone')
+    await run("document.querySelector('[name=\"Phase-QA\"]').parentElement.scrollIntoView({ block: 'nearest' })");
+  const toggleQA = () => run(`(() => { const box = document.querySelector('[name="Phase-QA"]');
+    box.focus({ preventScroll: true }); box.click(); })()`);
+  await toggleQA();
+  // Nothing scrolls between the reset and this check except the editor itself.
+  const notice = await run(`(() => {
+    const dialog = document.querySelector('#dialog'), note = document.querySelector('.plan-note');
+    const box = note.getBoundingClientRect(), outer = dialog.getBoundingClientRect();
+    const top = outer.top + dialog.clientTop, bottom = top + dialog.clientHeight;
+    return { text: note.textContent, top: box.top, bottom: box.bottom, visibleTop: top, visibleBottom: bottom,
+      focused: document.activeElement.name,
+      inside: box.height > 0 && box.top >= top && box.bottom <= bottom,
+      uncovered: [box.top + 2, box.bottom - 2].every(y => document.elementFromPoint(box.left + 5, y) === note) };
+  })()`);
+  check(notice.inside && notice.uncovered && notice.focused === 'Phase-QA', 'Phase reset notice is not visible', notice);
+  await shot('task-reset');
+  const reset = await run(`({ value: document.querySelector('#fields [name="Phase"]').value,
+    note: document.querySelector('.plan-note').textContent,
+    options: [...document.querySelectorAll('#fields [name="Phase"] option')].map(option => option.textContent) })`);
+  check(reset.value === '' && /reset to Not set/.test(reset.note) &&
+    reset.options.join() === 'Not set,Design,Code,Unit tests and fixes,Release', 'Current phase reset', reset);
+  const phaseState = () => run(`({ value: document.querySelector('#fields [name="Phase"]').value,
+    note: document.querySelector('.plan-note').textContent })`);
+  const pick = phase => run(`(() => { const list = document.querySelector('#fields [name="Phase"]');
+    list.value = '${phase}'; list.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await toggleQA();
+  let after = await phaseState();
+  check(after.value === '' && after.note === '', 'Notice after checking the phase again', after);
+  await pick('QA');
+  await toggleQA();
+  after = await phaseState();
+  check(after.value === '' && /reset to Not set/.test(after.note), 'Second reset', after);
+  await pick('Code');
+  after = await phaseState();
+  check(after.value === 'Code' && after.note === '', 'Notice after choosing a phase', after);
+  await run("document.querySelector('#dialog').scrollTop = 1e6");
+  check(await run(`(() => { const box = document.querySelector('#submit').getBoundingClientRect();
+    return box.top >= 0 && box.bottom <= innerHeight; })()`), 'Save button is out of reach');
+  await shot('task-planned-end');
+  await run("document.querySelector('#dialog').close()");
+
+  for (const [title, planned] of [['Finished with a plan', true], ['Finished without a plan', false]]) {
+    await open(title);
+    state = await dialogState();
+    checkDialog(state, 'Done details');
+    check(state.text.includes('Last phase') === planned && state.text.includes('Expected outcome') === planned, 'Done plan rows', state);
+    await shot(planned ? 'task-done-planned' : 'task-done-unplanned');
+    await run("document.querySelector('#dialog').close()");
+  }
+}
+
 let host, window;
 app.whenReady().then(async () => {
   try {
-    host = await startHost({ dir: path.join(scratch, 'data'), root: scratch, port: 0 });
+    host = await startHost({ dir: path.join(scratch, 'data'), root: scratch, port: 0 },
+      async () => '{"Reply":"Reviewed."}');
     const [origin, token] = host.url.split('/#desktop=');
     const response = await fetch(origin + '/api/change', { method: 'POST',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
@@ -41,6 +171,23 @@ app.whenReady().then(async () => {
         Lead: { Name: 'Orchestrator', Engine: 'Custom', Command: process.execPath } }) });
     if (!response.ok) throw Error(await response.text());
     const office = (await response.json())[0];
+    // Each save queues a review, so wait for a quiet office before using its revision.
+    const settled = async () => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const [current] = await (await fetch(origin + '/api/state', { headers: { Authorization: 'Bearer ' + token } })).json();
+        if (!current.Running && !current.Queue.length) return current;
+        await pause(20);
+      }
+      throw Error('The office did not finish its reviews.');
+    };
+    for (const task of tasks) {
+      const saved = await fetch(origin + '/api/change', { method: 'POST',
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ Action: 'task', OfficeID: office.ID, Revision: (await settled()).Revision,
+          Task: { Brief: 'Check the board and its dialogs.', Assignee: office.Lead, ...task } }) });
+      if (!saved.ok) throw Error(await saved.text());
+    }
+    await settled();
     window = new BrowserWindow({ width: 1280, height: 850, useContentSize: true, show: true,
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } });
     await window.loadURL(origin + '/?office=' + office.ID + '#desktop=' + token);
@@ -79,6 +226,7 @@ app.whenReady().then(async () => {
             fs.writeFileSync(path.join(output, size + '-' + theme + '-' + page.toLowerCase().replace(' ', '-') + '.png'),
               (await window.webContents.capturePage()).toPNG());
           }
+          if (page === 'Tasks') await checkTasks(window, size, theme);
           if (page === 'Version Control') {
             for (const [selector, surface, suffix] of [
               ['#appearance-menu summary', '.appearance-options', 'appearance'],
