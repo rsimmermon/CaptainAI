@@ -7,7 +7,6 @@ const { startHost } = require('../dist/host');
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-theme-smoke-'));
 const output = process.env.CAPTAIN_DISPLAY_OUTPUT || fs.mkdtempSync(path.join(os.tmpdir(), 'captain-theme-shots-'));
-fs.mkdirSync(output, { recursive: true });
 require('../dist/pull-requests').pullRequests = async () => ({
   isRepository: true, repository: 'captain/display-test', login: 'operator', total: 2,
   rows: [
@@ -30,6 +29,12 @@ async function waitFor(window, expression) {
   throw Error('Timed out waiting for the renderer: ' + expression);
 }
 
+// capturePage() sometimes returns the previous view, so capture through DevTools.
+async function screenshot(window, name) {
+  const { data } = await window.webContents.debugger.sendCommand('Page.captureScreenshot');
+  fs.writeFileSync(path.join(output, name + '.png'), Buffer.from(data, 'base64'));
+}
+
 const longText = 'Keyboard focus stays visible <b>everywhere</b> ' + 'unbroken'.repeat(12);
 const plan = { Outcome: longText, Criteria: ['Tab reaches every control', 'Escape closes the dialog', longText],
   Phases: ['Design', 'Code', 'Tests', 'QA', 'Release'], Phase: 'QA' };
@@ -48,8 +53,7 @@ async function checkTasks(window, size, theme) {
   };
   const shot = async name => {
     await pause(120);
-    fs.writeFileSync(path.join(output, size + '-' + theme + '-' + name + '.png'),
-      (await window.webContents.capturePage()).toPNG());
+    await screenshot(window, size + '-' + theme + '-' + name);
   };
   const open = title => run(`[...document.querySelectorAll('.task')]
     .find(card => card.querySelector('b').textContent === '${title}').click()`);
@@ -159,9 +163,29 @@ async function checkTasks(window, size, theme) {
   }
 }
 
-let host, window;
+// Only a completed check counts as a pass. app.quit() would exit 0 even after a failure.
+let host, window, exitCode = 1;
+function finish() {
+  // Run every step, so a cleanup error cannot hide the result or keep the app open.
+  for (const clean of [() => host?.close(), () => fs.rmSync(scratch, { recursive: true, force: true })]) {
+    try { clean(); } catch (error) { console.error(error); exitCode = 1; }
+  }
+  app.exit(exitCode);
+}
+app.on('window-all-closed', () => {
+  console.error('The window closed before the check finished.');
+  finish();
+});
+// A covered window or a crashed page can leave a page call waiting forever.
+setTimeout(() => {
+  console.error('The display check did not finish within two minutes.');
+  finish();
+}, 120000);
+// Keep drawing when another window covers this one on Windows.
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 app.whenReady().then(async () => {
   try {
+    fs.mkdirSync(output, { recursive: true });
     host = await startHost({ dir: path.join(scratch, 'data'), root: scratch, port: 0 },
       async () => '{"Reply":"Reviewed."}');
     const [origin, token] = host.url.split('/#desktop=');
@@ -190,6 +214,7 @@ app.whenReady().then(async () => {
     await settled();
     window = new BrowserWindow({ width: 1280, height: 850, useContentSize: true, show: true,
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } });
+    window.webContents.debugger.attach();
     await window.loadURL(origin + '/?office=' + office.ID + '#desktop=' + token);
     await waitFor(window, "!!document.querySelector('[data-page=\"Version Control\"]')");
 
@@ -203,7 +228,10 @@ app.whenReady().then(async () => {
           await waitFor(window, `document.querySelector('#page').textContent === '${page}'`);
           if (page === 'Version Control') await waitFor(window, "!!document.querySelector('.pr-results ul')");
           if (page === 'Home') {
-            await window.webContents.executeJavaScript(`(() => {
+            // Pause the page's own refresh, which could replace this sample before the screenshot.
+            await window.webContents.executeJavaScript(`(async () => {
+              while (busy) await new Promise(r => setTimeout(r, 10));
+              busy = true;
               const worker = { ...office.Agents[0], ID: 'sample-worker', Name: 'Marcus' };
               const preview = { ...office, Revision: office.Revision + 1,
                 Agents: [...office.Agents.filter(a => a.ID !== worker.ID), worker], Tasks: [{ ID: 'task', Title: 'Publish the feature branch', Status: 'In-Progress', Assignee: worker.ID }],
@@ -237,10 +265,9 @@ app.whenReady().then(async () => {
           if (['Home', 'Conversations', 'Agents', 'Version Control'].includes(page)) {
             await window.webContents.executeJavaScript('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
             await pause(240);
-            fs.writeFileSync(path.join(output, size + '-' + theme + '-' + page.toLowerCase().replace(' ', '-') + '.png'),
-              (await window.webContents.capturePage()).toPNG());
+            await screenshot(window, size + '-' + theme + '-' + page.toLowerCase().replace(' ', '-'));
           }
-          if (page === 'Home') await window.webContents.executeJavaScript('api().then(update)');
+          if (page === 'Home') await window.webContents.executeJavaScript('busy = false; api().then(update)');
           if (page === 'Tasks') await checkTasks(window, size, theme);
           if (page === 'Version Control') {
             for (const [selector, surface, suffix] of [
@@ -258,8 +285,7 @@ app.whenReady().then(async () => {
                   (theme === 'dark' ? 'rgb(32, 42, 40)' : 'rgb(255, 255, 255)'))
                 throw Error('Menu did not open with the expected theme: ' + JSON.stringify({ size, theme, suffix, menuState }));
               await pause(100);
-              fs.writeFileSync(path.join(output, size + '-' + theme + '-' + suffix + '.png'),
-                (await window.webContents.capturePage()).toPNG());
+              await screenshot(window, size + '-' + theme + '-' + suffix);
               await window.webContents.executeJavaScript(`document.querySelector('${selector}').parentElement.open = false`);
             }
             const dialogState = await window.webContents.executeJavaScript(`(() => {
@@ -273,8 +299,7 @@ app.whenReady().then(async () => {
                 (theme === 'dark' ? 'rgb(32, 42, 40)' : 'rgb(255, 255, 255)'))
               throw Error('Dialog did not open with the expected theme: ' + JSON.stringify({ size, theme, dialogState }));
             await pause(100);
-            fs.writeFileSync(path.join(output, size + '-' + theme + '-dialog.png'),
-              (await window.webContents.capturePage()).toPNG());
+            await screenshot(window, size + '-' + theme + '-dialog');
             await window.webContents.executeJavaScript("document.querySelector('#dialog').close()");
           }
           console.log(size + ' ' + theme + ' ' + page + ': ' + state.background);
@@ -282,13 +307,10 @@ app.whenReady().then(async () => {
       }
     }
     console.log('Display screenshots: ' + output);
+    exitCode = 0;
   } catch (error) {
     console.error(error);
-    process.exitCode = 1;
   } finally {
-    window?.destroy();
-    host?.close();
-    fs.rmSync(scratch, { recursive: true, force: true });
-    app.quit();
+    finish();
   }
-}).catch(error => { console.error(error); process.exitCode = 1; app.quit(); });
+}).catch(error => { console.error(error); app.exit(1); });
