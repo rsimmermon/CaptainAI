@@ -30,6 +30,8 @@ async function describe() {
     const el = document.activeElement;
     return {
       pageFocused: document.hasFocus(),
+      visibility: document.visibilityState,
+      paints: performance.getEntriesByType('paint').length,
       activeElement: el?.tagName + (el?.id ? '#' + el.id : ''),
       textSelected: el?.selectionStart !== el?.selectionEnd || !getSelection().isCollapsed,
       eventsSeen: window.inputEvents,
@@ -60,13 +62,22 @@ async function verify(win) {
   await run(
     "window.inputEvents={keydown:0,copy:0,paste:0};for(const type in inputEvents)addEventListener(type,()=>inputEvents[type]++,true)",
   );
-  // Simulated keys only reach a focused page, and focus can arrive late.
+  // Focus can arrive late on a new window.
   for (let i = 0; !(await run('document.hasFocus()')); i++) {
     if (i === 120) throw Error('The window never received keyboard focus.');
     win.focus();
     wc.focus();
     await delay(50);
   }
+  step('Wait for the page to accept keys');
+  // Chromium drops keys until a new page starts rendering. Shift has no effect of its own.
+  let attempts = 0;
+  do {
+    if (attempts++ === 120) throw Error('Simulated keys never reached the page.');
+    for (const type of ['keyDown', 'keyUp']) wc.sendInputEvent({ type, keyCode: 'Shift' });
+    await delay(50);
+  } while (!(await run('inputEvents.keydown')));
+  console.log('Key presses sent before one arrived: ' + attempts);
   step('Copy from the prompt');
   await run(
     "const promptBox=document.querySelector('#message');promptBox.focus();promptBox.value='copy from prompt';promptBox.setSelectionRange(5,16)",
