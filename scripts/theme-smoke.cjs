@@ -163,6 +163,52 @@ async function checkTasks(window, size, theme) {
   }
 }
 
+// The desktop sidebar's agent list scrolls only when its agents do not fit, and the last one stays reachable.
+async function checkAgentList(window, theme) {
+  const run = code => window.webContents.executeJavaScript(code);
+  const resize = (method, size) => window.webContents.debugger.sendCommand('Emulation.' + method, size);
+  await run(`(async () => {
+    while (busy) await new Promise(r => setTimeout(r, 10));
+    busy = true;
+    document.querySelector('#toggle-roster').click();
+  })()`);
+  // In a short window the navigation scrolls as a whole, so the list does not.
+  for (const [agents, height, scrolls] of [[6, 1100, false], [12, 1100, true], [12, 600, false]]) {
+    await resize('setDeviceMetricsOverride', { width: 1280, height, deviceScaleFactor: 0, mobile: false });
+    const state = await run(`(() => {
+      update([{ ...office, Revision: office.Revision + 1, Agents: Array.from({ length: ${agents} }, (_, i) =>
+        ({ ...office.Agents[0], ID: i ? 'sample-' + i : office.Lead, Name: 'Agent ' + (i + 1) })) }]);
+      const list = document.querySelector('.rail-list'), nav = document.querySelector('#nav');
+      const over = node => node.scrollHeight > node.clientHeight;
+      const last = list.lastElementChild;
+      last.scrollIntoView({ block: 'nearest' });
+      const box = last.getBoundingClientRect();
+      return { rows: list.children.length, scrolls: over(list), nested: over(list) && over(nav),
+        reachable: [box.top + 2, box.bottom - 2].every(y => last.contains(document.elementFromPoint(box.left + 20, y))) };
+    })()`);
+    if (state.rows !== agents || state.scrolls !== scrolls || state.nested || !state.reachable)
+      throw Error('Agent list does not fit the sidebar: ' + JSON.stringify({ theme, agents, height, state }));
+  }
+  // The pointer is usually over an agent, so the wheel there must still move the navigation.
+  const point = await run(`(() => {
+    document.querySelector('#nav').scrollTop = 0;
+    const box = document.querySelector('.rail-agent').getBoundingClientRect();
+    const x = box.left + 20, y = box.top + 10;
+    return { x, y, agent: !!document.elementFromPoint(x, y)?.closest('.rail-agent') };
+  })()`);
+  if (!point.agent) throw Error('No agent under the pointer: ' + JSON.stringify({ theme, point }));
+  await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',
+    { type: 'mouseWheel', x: point.x, y: point.y, deltaX: 0, deltaY: 200 });
+  let scrolled = 0;
+  for (let attempt = 0; attempt < 20 && !scrolled; attempt++) {
+    await pause(50);
+    scrolled = await run("document.querySelector('#nav').scrollTop");
+  }
+  if (!scrolled) throw Error('The wheel over an agent does not scroll the navigation: ' + JSON.stringify({ theme, point }));
+  await resize('clearDeviceMetricsOverride');
+  await run("document.querySelector('#toggle-roster').click(); busy = false; api().then(update)");
+}
+
 // Only a completed check counts as a pass. app.quit() would exit 0 even after a failure.
 let host, window, exitCode = 1;
 function finish() {
@@ -313,6 +359,7 @@ app.whenReady().then(async () => {
           }
           if (page === 'Home' || page === 'Conversations') await window.webContents.executeJavaScript('busy = false; api().then(update)');
           if (page === 'Tasks') await checkTasks(window, size, theme);
+          if (page === 'Agents' && size === 'desktop') await checkAgentList(window, theme);
           if (page === 'Version Control') {
             for (const [selector, surface, suffix] of [
               ['#appearance-menu summary', '.appearance-options', 'appearance'],
