@@ -770,6 +770,36 @@ main > header {
     grid-template-rows: minmax(0, 1fr) 24px minmax(0, var(--chat-height, 32%));
   }
 }
+/* A phone or a short window cannot fit a question card beside the activity pane,
+   so Home scrolls as a page while a question is open. */
+.home-chat .question-list {
+  scroll-margin-top: 8px;
+}
+@media (max-width: 720px), (max-height: 600px) {
+  body.home-open:has(.home-chat .question-list) {
+    height: auto;
+    overflow: visible;
+  }
+  .home-open:has(.home-chat .question-list) .wrap {
+    height: auto;
+  }
+  .home-panes:has(.home-chat .question-list) {
+    display: block;
+  }
+  .home-panes:has(.home-chat .question-list) #home-floor {
+    max-height: 45dvh;
+  }
+  .home-panes:has(.home-chat .question-list) #home-divider {
+    display: none;
+  }
+  .home-panes:has(.home-chat .question-list) #home-conversation {
+    margin-top: 12px;
+  }
+  .home-chat:has(.question-list) :is(.session-scroll, .session-compose) {
+    flex: none;
+    overflow: visible;
+  }
+}
 @media (max-height: 530px) {
   .home-open .wrap {
     padding-top: 6px;
@@ -1345,6 +1375,32 @@ main > header {
   box-shadow: inset 0 0 0 1px #84978d80;
   opacity: 0.75;
   cursor: not-allowed;
+}
+/* Shown after Send answer is pressed with an answer missing. */
+.question-card fieldset {
+  scroll-margin: 64px 0 12px;
+}
+.question-card fieldset.missing {
+  outline: 2px dashed currentColor;
+  outline-offset: 6px;
+  border-radius: 4px;
+}
+.question-card .question-flag {
+  margin-top: 0.3rem;
+  font-weight: 650;
+  opacity: 1;
+}
+.question-card .question-flag::before,
+.question-card .question-needed::before {
+  content: '! ';
+}
+.question-card .question-needed {
+  margin: 0 0 0.6rem;
+  font-weight: 650;
+}
+.question-card .question-needed:empty,
+.question-card .question-flag[hidden] {
+  display: none;
 }
 
 .home-chat .question-list {

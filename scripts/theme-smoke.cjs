@@ -388,6 +388,163 @@ async function checkUsage(window, size, theme) {
   await run('window.fetch = window.realFetch; CaptainUsage.poll()');
 }
 
+// Answer a two-question card with real clicks: on Home at each size, and in Conversations.
+const questionSizes = { desktop: [[1280, 850]], phone: [[390, 844], [412, 915], [320, 568]] };
+async function checkQuestions(window, size, theme) {
+  const run = code => window.webContents.executeJavaScript(code);
+  const command = (method, options) => window.webContents.debugger.sendCommand(method, options);
+  const places = [...questionSizes[size].map(([width, height]) => ['Home', width, height]), ['Conversations', ...questionSizes[size][0]]];
+  for (const [place, width, height] of places) {
+    const name = [size, theme, 'question', place.toLowerCase(), width].join('-');
+    const check = (ok, what, detail) => { if (!ok) throw Error(what + ': ' + JSON.stringify({ name, detail })); };
+    const shot = async step => { await pause(120); await screenshot(window, name + '-' + step); };
+    await command('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false });
+    // The answer goes to a stand-in for the host, which counts requests and replies when told to.
+    await run(`(() => {
+      window.realFetch ??= window.fetch;
+      window.answers = [];
+      window.fetch = (url, options) => !String(url).startsWith('/api/change') ? window.realFetch(url, options)
+        : new Promise((resolve, reject) => window.answers.push({ body: JSON.parse(options.body), resolve, reject }));
+      const option = (id, label, description) => ({ id, label, description });
+      window.sampleQuestion = { ID: '${name}', OfficeID: office.ID, AgentID: office.Lead, TaskID: '', State: 'open', kind: 'decision',
+        blocking: true, requiresHuman: true, items: [
+          { id: 'check', multiSelect: false, question: 'May the reviewer run one more check with the new code, before anything is published?',
+            options: [option('yes', 'Yes, one check (recommended)', 'Prints only names, percentages and reset times, and changes nothing.'),
+              option('no', 'No further check', 'Publish with the tests that use sample replies only.')] },
+          { id: 'publish', multiSelect: false, question: 'How should the change be published? It covers eleven files and adds tests and a README paragraph.',
+            options: [option('merge', 'Open a pull request and merge if the builds pass (recommended)', 'Merge after every platform build succeeds.'),
+              option('pr', 'Open a pull request only', 'You review and merge it yourself.'),
+              option('wait', 'Wait', 'Keep the change uncommitted for now.')] }] };
+      window.sampleOffice = state => ({ ...office, Revision: office.Revision + 1, Running: null, Queue: [],
+        Questions: [{ ...window.sampleQuestion, State: state }],
+        Inbox: [{ From: 'Orchestrator', To: 'You', Text: 'The review is finished.', Time: new Date().toISOString(), AgentIDs: [office.Lead] }] });
+      if ('${place}' === 'Conversations') { page = 'Conversations'; needsView = true; }
+      update([window.sampleOffice('open')]);
+    })()`);
+    await pause(150);
+    // What the operator can see: the card clipped by the window and by every pane that scrolls it.
+    const read = () => run(`(() => {
+      const card = document.querySelector('.question-card');
+      if (!card) return { gone: true, requests: window.answers.length };
+      const view = { top: 0, bottom: innerHeight };
+      let pane = null;
+      for (let node = card.parentElement; node && node !== document.body; node = node.parentElement) {
+        if (getComputedStyle(node).overflowY === 'visible') continue;
+        const box = node.getBoundingClientRect();
+        view.top = Math.max(view.top, box.top);
+        view.bottom = Math.min(view.bottom, box.bottom);
+        pane ??= node;
+      }
+      const box = card.getBoundingClientRect(), groups = [...card.querySelectorAll('fieldset')];
+      const starts = node => { const top = node.getBoundingClientRect().top; return top >= view.top - 1 && top <= view.bottom - 40; };
+      const button = card.querySelector('button[type=submit]'), style = getComputedStyle(button);
+      const message = card.querySelector('[role=status]'), error = card.querySelector('[role=alert]');
+      return { requests: window.answers.length, message: message.textContent, messageShown: message.offsetHeight > 0,
+        error: error.textContent, errorShown: error.offsetHeight > 0,
+        missing: groups.map(group => group.classList.contains('missing')).join(),
+        outlined: groups.map(group => getComputedStyle(group).outlineStyle !== 'none').join(),
+        flagged: groups.map(group => group.querySelector('.question-flag').offsetHeight > 0).join(),
+        starts: groups.map(starts).join(), focus: document.activeElement?.id || '',
+        checked: [...card.querySelectorAll('input:checked')].map(input => input.id.split('-').slice(-2).join('-')).join(),
+        disabled: button.disabled, fill: style.backgroundColor, ink: style.color, cursor: style.cursor, opacity: style.opacity,
+        height: Math.round(box.height), offset: Math.round(box.top - view.top),
+        shown: Math.round(Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top)),
+        paneScroll: pane?.scrollTop ?? 0, pageScroll: document.scrollingElement.scrollTop,
+        wide: card.scrollWidth > card.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 2 };
+    })()`);
+    // Scroll to a control as an operator would, then press it with the mouse.
+    const click = async selector => {
+      const point = await run(`(async () => {
+        const node = document.querySelector('.question-card').querySelector(${JSON.stringify(selector)});
+        node.scrollIntoView({ block: 'nearest' });
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const box = node.getBoundingClientRect(), x = box.left + Math.min(box.width / 2, 60), y = box.top + box.height / 2;
+        return { x, y, hit: node.contains(document.elementFromPoint(x, y)) };
+      })()`);
+      check(point.hit, 'Cannot reach ' + selector, point);
+      for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased'])
+        await command('Input.dispatchMouseEvent', { type, x: point.x, y: point.y, button: 'left', clickCount: 1 });
+      await pause(80);
+    };
+    const send = 'button[type=submit]', option = (item, choice) => 'fieldset:nth-of-type(' + item + ') label:nth-of-type(' + choice + ')';
+    // The page redraws on every update from the host. Nothing the operator did may move or vanish.
+    const redraw = async () => {
+      const before = await read();
+      await run("update([{ ...office, Revision: office.Revision + 1 }])");
+      await pause(60);
+      const after = await read();
+      for (const key of ['message', 'error', 'missing', 'checked', 'disabled', 'focus', 'paneScroll', 'pageScroll', 'shown'])
+        check(after[key] === before[key], 'A page update changed ' + key, { before, after });
+      return after;
+    };
+
+    let state = await read();
+    check(!state.gone && !state.wide, 'The question card is missing or too wide', state);
+    if (place === 'Home') {
+      // Room to read and answer, starting at the first question. A page too short to scroll further shows the whole card.
+      check(state.shown >= Math.min(state.height, 320) && state.offset >= 0 && (state.offset <= 40 || state.shown === state.height) &&
+        state.starts.startsWith('true'),
+        'The card on Home has too little room or does not open at the first question', state);
+    }
+    check(!state.disabled && !state.message && !state.messageShown && state.missing === 'false,false' && state.flagged === 'false,false',
+      'An untouched card already looks wrong', state);
+    const ready = state.fill;
+    await shot('open');
+
+    await click(send);
+    state = await read();
+    check(state.requests === 0 && state.message === 'Still needs an answer: questions 1 and 2 of 2' && state.messageShown &&
+      state.missing === 'true,true' && state.outlined === 'true,true' && state.flagged === 'true,true' && state.starts.startsWith('true') &&
+      state.focus === name + '-0-0' && !state.disabled && state.fill === ready,
+      'Send answer with nothing answered', state);
+    await shot('missing-both');
+
+    await click(option(2, 2));
+    state = await redraw();
+    check(state.message === 'Still needs an answer: question 1 of 2' && state.missing === 'true,false' && state.outlined === 'true,false' &&
+      state.flagged === 'true,false' && state.checked === '1-1', 'Second question only', state);
+    await click(send);
+    state = await redraw();
+    check(state.requests === 0 && state.message === 'Still needs an answer: question 1 of 2' && state.starts.startsWith('true') &&
+      state.focus === name + '-0-0', 'Send answer with the first question missing', state);
+    await shot('missing-first');
+
+    await click(option(1, 1));
+    state = await redraw();
+    check(state.requests === 0 && !state.message && !state.messageShown && state.missing === 'false,false' && state.outlined === 'false,false' &&
+      state.checked === '0-0,1-1' && !state.disabled && state.fill === ready, 'Both questions answered', state);
+
+    // One press sends one request. Until the host replies the button is disabled and looks it.
+    await click(send);
+    state = await redraw();
+    check(state.requests === 1 && state.disabled && state.fill !== ready && state.cursor === 'not-allowed', 'The button does not look disabled while sending', state);
+    await shot('sending');
+    await run("document.querySelector('.question-card button[type=submit]').click()");
+    check((await read()).requests === 1, 'A second press sent a second request');
+    await run("window.answers[0].reject(TypeError('Failed to fetch'))");
+    await pause(60);
+    state = await redraw();
+    check(state.error === 'Failed to fetch' && state.errorShown && !state.disabled && state.fill === ready && state.checked === '0-0,1-1',
+      'A failed answer is not reported or cannot be sent again', state);
+    await shot('failed');
+
+    await click(send);
+    state = await read();
+    check(state.requests === 2 && state.disabled && !state.error, 'The answer was not sent again', state);
+    const sent = await run(`(() => {
+      const { body, resolve } = window.answers[1];
+      resolve(new Response(JSON.stringify([window.sampleOffice('answered')])));
+      return body;
+    })()`);
+    check(sent.Action === 'answer' && sent.ID === name && JSON.stringify(sent.Answers) ===
+      '[{"id":"check","choices":["yes"],"text":""},{"id":"publish","choices":["pr"],"text":""}]', 'The wrong answer was sent', sent);
+    await waitFor(window, "!document.querySelector('.question-card')");
+    check((await read()).requests === 2, 'An extra request followed the answer');
+    await run("window.fetch = window.realFetch; page = 'Home'; needsView = false; render()");
+  }
+  await command('Emulation.clearDeviceMetricsOverride');
+}
+
 // Only a completed check counts as a pass. app.quit() would exit 0 even after a failure.
 let host, window, exitCode = 1;
 function finish() {
@@ -541,7 +698,10 @@ app.whenReady().then(async () => {
             await pause(240);
             await screenshot(window, size + '-' + theme + '-' + page.toLowerCase().replace(' ', '-'));
           }
-          if (page === 'Home') await checkUsage(window, size, theme);
+          if (page === 'Home') {
+            await checkUsage(window, size, theme);
+            await checkQuestions(window, size, theme);
+          }
           if (page === 'Home' || page === 'Conversations') await window.webContents.executeJavaScript('busy = false; api().then(update)');
           if (page === 'Tasks') await checkTasks(window, size, theme);
           if (page === 'Agents' && size === 'desktop') await checkAgentList(window, theme);
