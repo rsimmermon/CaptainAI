@@ -58,6 +58,8 @@ async function connect() {
   $('#pair').hidden = !localStorage.getItem('captain-admin');
   await refresh();
   setInterval(refresh, 1800);
+  // The Manage Offices window has no title bar to show usage in.
+  if (!managingOffices) CaptainUsage.start(api);
   // Keeps the working line's clock moving between refreshes.
   setInterval(() => {
     for (const node of document.querySelectorAll('[data-since]'))
@@ -145,7 +147,7 @@ function update(list) {
     history.replaceState(null, '', '/?office=' + encodeURIComponent(office.ID));
   document.title = office.Name + ' · CaptainAI';
   for (const k of ['Tasks', 'Queue', 'Inbox', 'Questions']) office[k] ??= [];
-  $('#crumb').textContent = office.Name;
+  $('#crumb').title = $('#crumb').textContent = office.Name;
   const next =
     office.ID +
     ':' +
@@ -311,8 +313,8 @@ function renderOfficeChooser() {
   }
   homeObserver?.disconnect();
   resizingHome = false;
-  $('#crumb').textContent = 'Workspace';
-  $('#page').textContent = 'Offices';
+  $('#crumb').title = $('#crumb').textContent = 'Workspace';
+  $('#page').title = $('#page').textContent = 'Offices';
   $('#nav').innerHTML = '';
   $('#content').innerHTML = '<div class="wrap office-setup"><h1>' +
     (offices.length ? 'Manage offices' : 'Set up your first office') + '</h1>' +
@@ -1671,7 +1673,7 @@ function render() {
     );
   const focused = document.activeElement?.id === 'message',
     selection = focused ? [$('#message').selectionStart, $('#message').selectionEnd] : null;
-  $('#page').textContent = page === 'Session' ? recipient().Name : page;
+  $('#page').title = $('#page').textContent = page === 'Session' ? recipient().Name : page;
   const searchFocus = document.activeElement?.matches('.roster-search')
     ? {
         id: document.activeElement.id,
