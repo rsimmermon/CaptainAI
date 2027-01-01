@@ -47,7 +47,14 @@ function connect(
         reject: (e: Error) => void;
       })
     | undefined;
-  let lastUsage = 0;
+  const modelWindows = new Map<string, number>();
+  let usageModel = '';
+  let lastUsage: number | undefined;
+  function reportUsage(limit?: number) {
+    if (lastUsage === undefined) return;
+    const capacity = limit ? ' / ' + limit.toLocaleString('en-US') : '';
+    active?.usage(lastUsage.toLocaleString('en-US') + capacity + ' tokens');
+  }
   let compactBoundary = false;
   let approvals = new AbortController();
   const requests = new Map<string, AbortController>();
@@ -146,7 +153,8 @@ function connect(
           (u.cache_creation_input_tokens || 0) +
           (u.cache_read_input_tokens || 0) +
           (u.output_tokens || 0);
-        active.usage(lastUsage.toLocaleString('en-US') + ' tokens');
+        usageModel = ev.message?.model || '';
+        reportUsage(modelWindows.get(usageModel));
       }
       if (active.worker)
         for (const part of ev.message?.content ?? []) {
@@ -177,12 +185,15 @@ function connect(
         close(Error('Claude did not confirm the expected session.'));
         return;
       }
-      const limit = (Object.values(ev.modelUsage ?? {}) as { contextWindow?: number }[])[0]
-        ?.contextWindow;
-      if (limit && lastUsage)
-        active.usage(
-          lastUsage.toLocaleString('en-US') + ' / ' + limit.toLocaleString('en-US') + ' tokens',
-        );
+      const models = Object.entries(ev.modelUsage ?? {}) as [string, { contextWindow?: number }][];
+      for (const [model, info] of models) {
+        const window = info?.contextWindow;
+        if (typeof window === 'number' && Number.isSafeInteger(window) && window > 0)
+          modelWindows.set(model, window);
+      }
+      const model = usageModel || (models.length === 1 ? models[0][0] : '');
+      const limit = modelWindows.get(model);
+      if (limit) reportUsage(limit);
       clearTimeout(timer);
       if (!active.session.keepWarm) {
         timer = setTimeout(shutdown, idleMilliseconds());
@@ -201,6 +212,8 @@ function connect(
       timer = setTimeout(() => close(Error('Claude turn timed out.')), 30 * 60_000);
       return new Promise<string>((resolve, reject) => {
         compactBoundary = false;
+        usageModel = '';
+        lastUsage = undefined;
         approvals = new AbortController();
         toolsUsed.clear();
         approved.clear();

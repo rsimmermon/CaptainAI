@@ -240,6 +240,7 @@ app.whenReady().then(async () => {
             fs.writeFileSync(path.join(output, size + '-' + theme + '-' + page.toLowerCase().replace(' ', '-') + '.png'),
               (await window.webContents.capturePage()).toPNG());
           }
+          if (page === 'Home') await window.webContents.executeJavaScript('api().then(update)');
           if (page === 'Tasks') await checkTasks(window, size, theme);
           if (page === 'Version Control') {
             for (const [selector, surface, suffix] of [

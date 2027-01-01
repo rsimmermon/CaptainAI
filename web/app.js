@@ -740,6 +740,9 @@ function contextPercent(value) {
 }
 function contextMeter(a) {
   const used = contextPercent(a.Context);
+  if (used === null && /^[\d,]+ tokens$/.test(a.Context || ''))
+    return '<span class="ctx-meter" title="Token count reported. Context window size has not been reported.">' +
+      esc(a.Context) + '</span>';
   const label = used === null ? 'Unavailable' : used + '%';
   return (
     '<span class="ctx-meter" title="Last reported model context, including instructions and tool definitions: ' +

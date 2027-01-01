@@ -1290,6 +1290,8 @@ test('agent cards and navigation share status and measured context percentages',
     ['', null],
   ])
     assert.equal(ctx.contextPercent(reading), pct);
+  assert.match(ctx.contextMeter({...a,Context:'204,515 tokens'}), /204,515 tokens/);
+  assert.doesNotMatch(ctx.contextMeter({...a,Context:'204,515 tokens'}), /Unavailable|role="meter"/);
   assert.equal(ctx.agentStatus(a), 'Idle');
   a.LastTurnEndedAt = Date.now() - 16 * 60_000;
   assert.equal(ctx.agentStatus(a), 'Sleeping');
@@ -3249,4 +3251,30 @@ test('Home shows the current worker report, last observed checks and who needs t
   ctx.sample.Failures = {t:{paused:true}};
   assert.match(paint(),/Paused after repeated failures/);
   assert.doesNotMatch(paint(),/PR #4|no checks on the branch/);
+});
+
+test('Claude keeps live percentages tied to the model that reported its window', async t => {
+  const { claudeTurn, releaseClaude } = require('../dist/claude-session');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-claude-window-'));
+  const script = path.join(dir, 'mock.cjs');
+  const key = 'window/' + dir;
+  t.after(async () => { releaseClaude(key); await fs.promises.rm(dir, {recursive:true,force:true,maxRetries:5}); });
+  fs.writeFileSync(script, `
+    require('node:readline').createInterface({input:process.stdin}).on('line', model => {
+      const send = value => console.log(JSON.stringify(value));
+      send({type:'system',subtype:'init',session_id:'session'});
+      send({type:'assistant',message:{model,usage:{input_tokens:500},content:[]}});
+      send({type:'result',session_id:'session',result:'ok',modelUsage:{small:{contextWindow:1000},large:{contextWindow:5000}}});
+    });`);
+  const session = { key, keepWarm:true, record(){}, unavailable(){} };
+  const controller = new AbortController();
+  async function read(model) {
+    const readings = [];
+    await claudeTurn('Priya',process.execPath,[script],dir,session,model+'\n',true,controller.signal,
+      {usage:v=>readings.push(v),activity(){}});
+    return readings;
+  }
+  assert.deepEqual(await read('large'), ['500 tokens','500 / 5,000 tokens']);
+  assert.equal((await read('large'))[0], '500 / 5,000 tokens');
+  assert.deepEqual(await read('unknown'), ['500 tokens']);
 });
