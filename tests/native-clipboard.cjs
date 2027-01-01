@@ -10,17 +10,34 @@ app.setPath('userData', tmp);
 process.env.CAPTAIN_DATA = tmp;
 process.env.CAPTAIN_PORT = '0';
 const started = Date.now();
-let current;
+let current, testWindow;
 // Name each step as it starts, so a stalled build shows where it stopped.
 function step(name) {
   current = name;
   console.log('[' + ((Date.now() - started) / 1000).toFixed(1) + 's] ' + name);
 }
 step('Start the app');
-const timeout = setTimeout(() => {
+const timeout = setTimeout(async () => {
   console.error('Clipboard smoke test timed out during: ' + current);
+  await describe();
   app.exit(1);
 }, 45000);
+// Describe the input state after a failure without printing any text.
+async function describe() {
+  if (!testWindow) return;
+  console.error('Window focused: ' + testWindow.isFocused());
+  const page = testWindow.webContents.executeJavaScript(`(() => {
+    const el = document.activeElement;
+    return {
+      pageFocused: document.hasFocus(),
+      activeElement: el?.tagName + (el?.id ? '#' + el.id : ''),
+      textSelected: el?.selectionStart !== el?.selectionEnd || !getSelection().isCollapsed,
+      eventsSeen: window.inputEvents,
+    };
+  })()`);
+  const state = await Promise.race([page, delay(2000, 'The page did not respond.')]).catch(String);
+  console.error('Page state: ' + JSON.stringify(state));
+}
 async function until(check) {
   for (let i = 0; i < 120; i++) {
     if (await check()) return;
@@ -39,9 +56,18 @@ async function verify(win) {
   await run('change(' + JSON.stringify({ Action: 'office', Name: 'Clipboard test', Root: tmp,
     Lead: { Name: 'Lead', Engine: 'Custom', Command: process.execPath } }) + ')');
   await until(() => run("Boolean(document.querySelector('#message'))"));
+  step('Focus the window');
+  await run(
+    "window.inputEvents={keydown:0,copy:0,paste:0};for(const type in inputEvents)addEventListener(type,()=>inputEvents[type]++,true)",
+  );
+  // Simulated keys only reach a focused page, and focus can arrive late.
+  for (let i = 0; !(await run('document.hasFocus()')); i++) {
+    if (i === 120) throw Error('The window never received keyboard focus.');
+    win.focus();
+    wc.focus();
+    await delay(50);
+  }
   step('Copy from the prompt');
-  win.focus();
-  wc.focus();
   await run(
     "const promptBox=document.querySelector('#message');promptBox.focus();promptBox.value='copy from prompt';promptBox.setSelectionRange(5,16)",
   );
@@ -75,6 +101,7 @@ async function verify(win) {
   assert.equal(await run("document.querySelector('#message').value"), 'caption stays');
 }
 app.once('browser-window-created', (_event, win) => {
+  testWindow = win;
   win.webContents.once('did-finish-load', () =>
     verify(win)
       .then(() => {
@@ -84,8 +111,9 @@ app.once('browser-window-created', (_event, win) => {
         // app.quit() would wait on the quit prompt, which nobody can answer in CI.
         app.exit(0);
       })
-      .catch((error) => {
+      .catch(async (error) => {
         console.error(error);
+        await describe();
         app.exit(1);
       }),
   );
