@@ -177,6 +177,24 @@ nav svg,
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+@media (min-width: 721px) {
+  #nav {
+    gap: 2px;
+  }
+  #nav [data-page] {
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 5px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 18px;
+  }
+  #nav [data-page] svg {
+    width: 15px;
+    height: 15px;
+    flex: none;
+  }
+}
 .railfoot {
   margin-top: auto;
   border-top: 1px solid #3d5b4d;
