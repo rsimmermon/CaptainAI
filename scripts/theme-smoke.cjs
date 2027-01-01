@@ -227,6 +227,42 @@ app.whenReady().then(async () => {
             `document.querySelector('[data-page="${page}"]').click()`);
           await waitFor(window, `document.querySelector('#page').textContent === '${page}'`);
           if (page === 'Version Control') await waitFor(window, "!!document.querySelector('.pr-results ul')");
+          if (page === 'Conversations') {
+            await window.webContents.executeJavaScript(`(async () => {
+              while (busy) await new Promise(r => setTimeout(r, 10));
+              busy = true;
+              const row = (From, To, Text) => ({ From, To, Text, Time: new Date().toISOString(), AgentIDs: [office.Lead] });
+              update([{ ...office, Revision: office.Revision + 1, Inbox: [
+                row('You', 'Orchestrator', 'How did verification go?'),
+                row('Orchestrator', 'You', 'All checks passed.'),
+                row('Builder', 'Orchestrator', 'Verification report\\n\\n' + 'The build and packaging checks passed. '.repeat(80)),
+                { ...row('Builder', 'Office', 'Using Bash.'), Tool: { name: 'Bash', detail: 'npm test' } },
+              ] }]);
+              const cards = document.querySelectorAll('.session-message');
+              const card = cards[2], toggle = card.querySelector('.turn-toggle'), body = card.querySelector('.turn-body');
+              const stripe = node => getComputedStyle(node).borderInlineStartColor;
+              if (new Set([...cards].slice(0, 3).map(stripe)).size !== 3 || stripe(cards[2]) !== stripe(cards[3]))
+                throw Error('Expected distinct sender colors and a matching tool stripe');
+              const height = card.offsetHeight;
+              const pane = card.parentElement, style = getComputedStyle(pane);
+              const available = pane.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+              if (Math.abs(card.offsetWidth - available) > 1)
+                throw Error('Long message does not use the available conversation width');
+              if (cards[1].offsetWidth >= cards[1].parentElement.clientWidth - 32)
+                throw Error('Short incoming message stretches across the conversation');
+              if (cards.length !== 4 || cards[1].offsetTop - (cards[0].offsetTop + cards[0].offsetHeight) < 10 ||
+                  toggle.hidden || toggle !== card.lastElementChild) throw Error('Message spacing or disclosure missing');
+              toggle.click();
+              if (card.offsetHeight <= height || body.scrollHeight > body.clientHeight + 1 || toggle.hidden)
+                throw Error('Expanded message did not grow to fit');
+              render();
+              const less = document.querySelector('[data-turn="2"]');
+              if (less.hidden || less.getAttribute('aria-expanded') !== 'true') throw Error('Expanded disclosure lost on refresh');
+              less.click();
+              if (less.closest('article').offsetHeight !== height) throw Error('Message did not collapse');
+              document.querySelector('.session-scroll').scrollTop = 0;
+            })()`);
+          }
           if (page === 'Home') {
             // Pause the page's own refresh, which could replace this sample before the screenshot.
             await window.webContents.executeJavaScript(`(async () => {
@@ -275,7 +311,7 @@ app.whenReady().then(async () => {
             await pause(240);
             await screenshot(window, size + '-' + theme + '-' + page.toLowerCase().replace(' ', '-'));
           }
-          if (page === 'Home') await window.webContents.executeJavaScript('busy = false; api().then(update)');
+          if (page === 'Home' || page === 'Conversations') await window.webContents.executeJavaScript('busy = false; api().then(update)');
           if (page === 'Tasks') await checkTasks(window, size, theme);
           if (page === 'Version Control') {
             for (const [selector, surface, suffix] of [

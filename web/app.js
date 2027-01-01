@@ -1334,39 +1334,53 @@ function messageKind(e) {
   if (!e.QuestionID && !e.RetryJob && (statusSenders.has(e.From) || statusRecipients.has(e.To))) return 'note';
   return 'incoming';
 }
-function messageRow(e, index, prev) {
-  const kind = messageKind(e), before = prev && messageKind(prev);
+// Assign hues in office history order so filtering the transcript or adding a hire
+// preserves established colors. The lead always gets the first hue.
+function messageTints() {
+  const roster = new Map(office.Agents.map(a => [a.Name, a.ID]));
+  const hues = new Map([[office.Lead, 170]]);
+  const sender = m => m.SenderID || roster.get(m.From) || m.From;
+  for (const message of office.Inbox) {
+    if (message.From === 'You' || statusSenders.has(message.From)) continue;
+    const id = sender(message);
+    if (!hues.has(id)) hues.set(id, (170 + hues.size * 137.508) % 360);
+  }
+  return message => message.From === 'You' || statusSenders.has(message.From) ? undefined : hues.get(sender(message));
+}
+function messageRow(e, index, prev, tint) {
+  const kind = messageKind(e);
+  const block = 'session-message ' + (prev && prev.From !== e.From ? 'sender-change ' : '');
+  const hue = tint(e);
+  const stripe = hue === undefined ? '' : ' style="border-inline-start-color:oklch(var(--sender-lightness) 0.15 ' + hue + ')"';
   const clock = new Date(e.Time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   if (kind === 'tool') {
     const tool = toolOf(e), key = office.ID + '/' + index;
     const line = commandLine(tool.detail);
     const thinking = tool.name === 'Thinking';
     const summary =
-      (prev?.From === e.From ? '' : '<span class="chat-tool-from">' + esc(e.From) + '</span>') +
+      '<span class="chat-tool-from">' + esc(e.From) + '</span>' +
       '<span class="chat-tool-name">' + esc(tool.name) + '</span>' +
       (line ? '<span class="chat-tool-detail">' + esc(line.length > 160 ? line.slice(0, 159) + '…' : line) + '</span>' : '') +
       (tool.failed ? '<span class="chat-tool-failed">failed</span>' : '') +
       (tool.ms >= 1000 ? '<span class="chat-tool-time">' + esc(elapsed(tool.ms)) + '</span>' : '');
     return tool.detail || tool.output
-      ? '<details class="session-message chat-tool' + (thinking ? ' chat-thinking' : '') + '" data-tool="' + index +
+      ? '<details class="' + block + 'chat-tool' + (thinking ? ' chat-thinking' : '') + '"' + stripe + ' data-tool="' + index +
         '" title="' + esc(e.From + ' · ' + clock) + '"' +
         (openTools.has(key) ? ' open' : '') + '><summary>' + summary + '</summary>' +
         (tool.detail ? '<pre class="chat-tool-input">' + esc(tool.detail) + '</pre>' : '') +
         (tool.output ? '<pre class="chat-tool-output">' + esc(tool.output) + '</pre>' : '') + '</details>'
-      : '<div class="session-message chat-tool is-plain" title="' + esc(e.From + ' · ' + clock) + '">' + summary + '</div>';
+      : '<div class="' + block + 'chat-tool is-plain"' + stripe + ' title="' + esc(e.From + ' · ' + clock) + '">' + summary + '</div>';
   }
   const expanded = expandedTurns.has(office.ID + '/' + index);
   const question = e.QuestionID && office.Questions?.find((q) => q.ID === e.QuestionID);
   // Status with no real recipient names only its sender.
   const to = statusRecipients.has(e.To) ? '' : e.To;
-  const sameVoice = before === kind && prev.From === e.From && (statusRecipients.has(prev.To) ? '' : prev.To) === to;
   const task = e.TaskID !== (prev?.TaskID ?? '') && office.Tasks.find((t) => t.ID === e.TaskID);
   return (
-    '<article class="session-message ' + kind + '" title="' + esc(clock) + '">' +
-    (sameVoice ? '' :
-      '<h3 class="turn-heading"><strong>' + esc(e.From) + '</strong>' +
+    '<article class="' + block + kind + '"' + stripe + ' title="' + esc(clock) + '">' +
+    '<h3 class="turn-heading"><strong>' + esc(e.From) + '</strong>' +
       (to ? '<span class="turn-route"><span aria-hidden="true">→</span> ' + esc(to) + '</span>' : '') +
-      '<time datetime="' + esc(e.Time) + '">' + esc(clock) + '</time></h3>') +
+      '<time datetime="' + esc(e.Time) + '">' + esc(clock) + '</time></h3>' +
     '<div class="turn-body" id="turn-body-' + index + '" data-expanded="' + expanded +
     '"><div class="chat-bubble is-markdown" data-body="' + index + '"></div></div>' +
     (e.Outputs || []).map(f => chatFileButton(f, 'output')).join('') +
@@ -1409,10 +1423,11 @@ document.addEventListener('toggle', (event) => {
   else openTools.delete(key);
 }, true);
 function transcript(a, all = false) {
+  const tint = messageTints();
   let prev;
   const rows = office.Inbox.map((e, i) => {
     if (!all && !e.AgentIDs?.includes(a.ID)) return '';
-    const row = messageRow(e, i, prev);
+    const row = messageRow(e, i, prev, tint);
     prev = e;
     return row;
   }).join('');
@@ -1430,8 +1445,8 @@ function transcript(a, all = false) {
 let turnObserver;
 function measureTurn(body) {
   const button = body.closest('.session-message').querySelector('.turn-toggle');
-  const previewHeight = parseFloat(getComputedStyle(body.parentElement).maxHeight) || Infinity;
-  button.hidden = body.getBoundingClientRect().height <= previewHeight + 0.5;
+  const panel = body.parentElement;
+  button.hidden = panel.dataset.expanded !== 'true' && body.getBoundingClientRect().height <= panel.clientHeight + 0.5;
 }
 let resizingHome = false;
 let homeObserver;
@@ -1684,7 +1699,7 @@ function render() {
       '<section class="session home-chat" id="home-conversation"><div class="session-scroll" data-scroll="' +
       esc(office.ID + '/home') +
       '">' +
-      (response >= 0 ? messageRow(office.Inbox[response], response) : '') +
+      (response >= 0 ? messageRow(office.Inbox[response], response, undefined, messageTints()) : '') +
       questionList(pendingQuestions()) +
       '</div>' +
       (pendingQuestions().length ? inboxFilter('needs') : '') +
@@ -2382,6 +2397,7 @@ document.addEventListener('click', (e) => {
     panel.dataset.expanded = String(expanded);
     btn.setAttribute('aria-expanded', String(expanded));
     btn.textContent = expanded ? 'Show Less' : 'Show More';
+    measureTurn(panel.querySelector('[data-body]'));
     return;
   }
   if (btn.dataset.withdraw) {

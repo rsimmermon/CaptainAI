@@ -3547,25 +3547,79 @@ test('stop ends a turn even when a background program holds its output open', as
   }
 });
 
-test('only the operator can restart a stopped task', async (t) => {
-  const { host, o, start } = stoppable(t);
-  await start();
-  host.change({ Action: 'stop', OfficeID: o.ID, RunID: o.Running.RunID });
-  await waitFor(() => !o.Running, 'the stop');
-  const card = o.Tasks[0], lead = o.Agents[0];
-  const again = () => JSON.stringify({ Dispatch: true, Task: { ...card, Status: 'To-Do' } });
-  const automatic = { Kind: 'review', AgentID: lead.ID, Brief: 'x', TaskID: card.ID, Depth: 0 };
-  // Moving the card without dispatching it does not lift the stop.
-  host.decide(o, lead, automatic, JSON.stringify({ Task: { ...card, Status: 'To-Do' } }));
+test('queued reviews cannot restart or complete a stopped task; fresh direction can restart it', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-stop-review-'));
+  let attempts = 0;
+  const host = makeOffices(dir, dir, async (agent, root, prompt, work, usage, signal) => {
+    if (work) {
+      attempts++;
+      return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(Error('ended')), { once: true }));
+    }
+    const o = host.list[0], job = o.Running;
+    if (!o.Tasks.length) return JSON.stringify({ Hire: { Name: 'Builder' }, Dispatch: true,
+      Task: { Title: 'Build release', Assignee: 'Builder' } });
+    if (job.Correction) return '{"Reply":"Leaving the stopped task alone."}';
+    return JSON.stringify({ Dispatch: job.Brief !== 'Review the board',
+      Task: { ...o.Tasks[0], Status: 'Done' } });
+  });
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const o = host.list[0], edit = values => host.change({ OfficeID: o.ID, Revision: o.Revision, ...values });
+  edit({ Action: 'message', Text: 'Start' });
+  await waitFor(() => attempts === 1, 'first worker turn');
+  edit({ Action: 'message', Text: 'Resume Build release' });
+  o.Queue.push({ Kind: 'review', AgentID: o.Lead, TaskID: '', Depth: 0, Brief: 'Review the board' });
+  edit({ Action: 'stop', RunID: o.Running.RunID });
+  await waitFor(() => !o.Running && !o.Queue.length, 'queued reviews');
+  assert.equal(attempts, 1);
+  assert.equal(o.Tasks[0].Status, 'Needs-Input');
   assert.equal(o.Tasks[0].Stopped, true);
-  assert.equal(host.decide(o, lead, automatic, again()), false);
-  assert.match(o.Queue[0].Correction, /operator stopped this task/);
-  o.Queue.length = 0;
-  assert.equal(host.decide(o, lead, { ...automatic, Operator: true }, again()), true);
-  host.schedule();
-  await waitFor(() => o.Running?.Kind === 'work', 'the restarted worker');
-  // A message from the operator is marked as theirs, so the review it starts may dispatch again.
-  host.change({ Action: 'message', OfficeID: o.ID, Text: 'Carry on' });
-  assert.equal(o.Queue.at(-1).Operator, true);
+  const notice = o.Inbox.find(m => m.Text.includes('You stopped Builder'));
+  assert.ok(notice.AgentIDs.includes(o.Lead));
+  assert.equal(notice.TaskID, o.Tasks[0].ID);
+  edit({ Action: 'message', Text: 'Resume Build release' });
+  edit({ Action: 'message', Text: 'Resume Build release' });
+  await waitFor(() => attempts === 2, 'authorized work');
+  edit({ Action: 'stop', RunID: o.Running.RunID });
+  await waitFor(() => !o.Running && !o.Queue.length, 'review authorized before second stop');
+  assert.equal(attempts, 2);
+  assert.equal(o.Tasks[0].Status, 'Needs-Input');
+});
+
+test('a human answer after stopping worker question triage resumes that worker once across restart', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-stop-triage-'));
+  let resumed = 0;
+  const runner = async (agent, root, prompt, work, usage, signal) => {
+    if (prompt.startsWith('Review this clarification'))
+      return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(Error('ended')), { once: true }));
+    if (work && prompt.includes('Resume from these checkpoints')) {
+      assert.ok(prompt.includes('Ship the blue build'));
+      resumed++;
+      return '{"Report":"Completed"}';
+    }
+    if (work) return JSON.stringify({ Question: { kind: 'clarification', checkpoint: 'Ready to ship',
+      items: [{ id: 'target', question: 'Which build?' }] } });
+    if (!host.list[0].Tasks.length) return JSON.stringify({ Hire: { Name: 'Builder' }, Dispatch: true,
+      Task: { Title: 'Ship build', Assignee: 'Builder' } });
+    return '{"Reply":"Reviewed"}';
+  };
+  let host = makeOffices(dir, dir, runner);
+  t.after(() => { host.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  let o = host.list[0];
+  const edit = values => host.change({ OfficeID: o.ID, Revision: o.Revision, ...values });
+  edit({ Action: 'message', Text: 'Ship' });
+  await waitFor(() => o.Running?.TriageID, 'clarification triage');
+  edit({ Action: 'stop', RunID: o.Running.RunID });
+  await waitFor(() => !o.Running && o.Questions[0].State === 'open', 'reopened question');
+  const response = { Action: 'answer', ID: o.Questions[0].ID,
+    Answers: [{ id: 'target', choices: [], text: 'Ship the blue build' }] };
+  edit(response);
+  edit(response);
+  host.stop();
+  host = makeOffices(dir, dir, runner);
+  o = host.list[0];
+  await waitFor(() => !o.Running && !o.Queue.length, 'resumed worker and review');
+  assert.equal(resumed, 1);
+  assert.equal(o.Questions[0].Delivery, 'delivered');
+  assert.equal(o.Tasks[0].Status, 'In-Progress');
   assert.equal(o.Tasks[0].Stopped, undefined);
 });
