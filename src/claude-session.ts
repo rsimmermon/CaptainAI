@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import type { SessionTurn } from './sessions';
 import { fingerprint, toolResult, toolUse, type ToolUse } from './sessions';
 import { runningAgents, idleMilliseconds } from './codex-server';
+import { endProcess, stoppedByOperator } from './processes';
 
 interface Callbacks {
   compact?: boolean;
@@ -60,7 +61,7 @@ function connect(
   const requests = new Map<string, AbortController>();
   const toolsUsed = new Map<string, string>();
   const approved = new Set<string>();
-  function close(err = Error('Claude session closed.')) {
+  function close(err = Error('Claude session closed.'), cause = signal) {
     if (closed) return;
     closed = true;
     approvals.abort();
@@ -68,8 +69,8 @@ function connect(
     signal.removeEventListener('abort', shutdown);
     clients.delete(key);
     if (pid) runningAgents.delete(pid);
+    endProcess(child, cause);
     child.stdin.end();
-    child.kill();
     active?.reject(err);
     active = undefined;
   }
@@ -78,8 +79,8 @@ function connect(
   child.stderr.on('data', (v) => {
     errorText = (errorText + v).slice(-4000);
   });
-  child.once('error', close);
-  child.stdin.on('error', close);
+  child.once('error', (error) => close(error));
+  child.stdin.on('error', (error) => close(error));
   child.once('close', () => {
     if (active?.session.id && /no conversation found|session (?:was )?not found/i.test(errorText))
       active.session.unavailable();
@@ -259,5 +260,9 @@ export function claudeTurn(
     );
     clients.set(session.key, client);
   }
-  return client.run(input, session, worker, callbacks);
+  // A warm client was connected under an earlier turn, so this turn's stop needs its own listener.
+  const running = client;
+  const stop = () => running.close(stoppedByOperator, signal);
+  signal.addEventListener('abort', stop, { once: true });
+  return running.run(input, session, worker, callbacks).finally(() => signal.removeEventListener('abort', stop));
 }

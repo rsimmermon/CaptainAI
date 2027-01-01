@@ -4,6 +4,7 @@ import { toolResult, toolUse, type SessionTurn, type ToolUse } from './sessions'
 import type { Agent } from './office';
 import type { Attachment } from './attachments';
 import { codexServerCommand, engineEnv } from './catalog';
+import { endProcess, stoppedByOperator } from './processes';
 
 export const runningAgents = new Map<number, string>();
 const servers = new Map<string, CodexServer>();
@@ -117,7 +118,7 @@ class CodexServer {
       this.send({ id, method, params });
     });
   }
-  close(error = Error('Codex session closed.')) {
+  close(error = Error('Codex session closed.'), cause = this.signal) {
     if (this.dead) return;
     this.dead = true;
     this.approvals.abort();
@@ -125,8 +126,8 @@ class CodexServer {
     this.signal.removeEventListener('abort', this.shutdown);
     if (servers.get(this.key) === this) servers.delete(this.key);
     if (this.process.pid) runningAgents.delete(this.process.pid);
+    endProcess(this.process, cause);
     this.process.stdin.end();
-    this.process.kill();
     for (const req of this.pending.values()) req.reject(error);
     this.pending.clear();
     this.onExit?.(error);
@@ -331,7 +332,11 @@ export function codexTurn(
     server = new CodexServer(session.key, agent.Name, cwd, signal);
     servers.set(session.key, server);
   }
-  return server.run(agent, cwd, prompt, worker, session, files, activity, usage);
+  const running = server;
+  const stop = () => running.close(stoppedByOperator, signal);
+  signal.addEventListener('abort', stop, { once: true });
+  return running.run(agent, cwd, prompt, worker, session, files, activity, usage)
+    .finally(() => signal.removeEventListener('abort', stop));
 }
 
 export async function readCodexResult(
