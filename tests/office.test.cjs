@@ -2017,6 +2017,46 @@ test('handoff limit asks for direction on the assigned task and resumes through 
   assert.equal(office.Tasks[0].Status,'Done');
 });
 
+test('an operator answer renews the handoff allowance once, including after restart', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-directed-handoffs-'));
+  let workTurns = 0;
+  let ask = true;
+  let task;
+  const runner = async (_agent, _cwd, _prompt, worker) => {
+    if (worker) { workTurns++; return 'Worker report'; }
+    if (ask) {
+      ask = false;
+      return JSON.stringify({Question:{kind:'decision', requiresHuman:true, blocking:true,
+        checkpoint:'Review complete', items:[{id:'next', question:'Proceed to the next step?'}]}});
+    }
+    return JSON.stringify({Task:task, Dispatch:true});
+  };
+  let host = makeOffices(dir, dir, runner);
+  t.after(() => { host.stop(); fs.rmSync(dir, {recursive:true,force:true}); });
+  let o = host.list[0];
+  task = {ID:'task',Title:'Final review',Brief:'Review it',Assignee:o.Lead,Status:'In-Progress'};
+  o.Tasks.push(task);
+  o.Queue.push({Kind:'review',AgentID:o.Lead,TaskID:task.ID,Depth:8,Brief:'Review'});
+  async function idle() {
+    for (let n=0; n<200 && (o.Running || o.Queue.length); n++) await new Promise(r=>setTimeout(r,5));
+    assert.equal(o.Running,null);
+    assert.equal(o.Queue.length,0);
+  }
+  await idle();
+  const question = o.Questions[0];
+  assert.equal(question.Source.Depth,8);
+  host.change({Action:'answer',OfficeID:o.ID,ID:question.ID,Answers:[{id:'next',choices:[],text:'Proceed.'}]});
+  host.stop();
+  host = makeOffices(dir, dir, runner);
+  o = host.list[0];
+  await idle();
+  assert.equal(o.Questions[0].Delivery,'delivered');
+  assert.equal(workTurns,4);
+  assert.equal(o.Questions.length,2);
+  assert.equal(o.Questions[1].State,'open');
+  assert.match(o.Questions[1].items[0].question,/handoff limit/);
+});
+
 test('resumed office reviews use acknowledged deltas and retain the exact agent session after restart', async t => {
   const {Offices}=require('../dist/office');
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'captain-delta-'));

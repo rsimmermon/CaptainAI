@@ -1642,6 +1642,9 @@ export class Offices {
     const task = o.Tasks.find((t) => t.ID === j.TaskID);
     const triage = o.Questions.find((q) => q.ID === j.TriageID);
     const deliveries = o.Questions.filter((q) => j.DeliveryIDs?.includes(q.ID));
+    // A human answer starts a new stretch of automatic handoffs. Apply this
+    // on delivery so continuations saved by older hosts get the same behavior.
+    if (deliveries.some(q => !q.Gate && q.Answer?.author === 'operator')) j.Depth = 0;
     if (
       deliveries.some((q) => q.blocking) &&
       task?.Status === 'Needs-Input' &&
