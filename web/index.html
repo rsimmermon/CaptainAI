@@ -28,7 +28,15 @@
     <main>
       <header>
         <span id="crumb">Workspace</span><b>/</b><strong id="page">Home</strong
-        ><span class="host"><i></i> Office host</span>
+        ><details class="usage" id="usage" hidden>
+          <summary title="AI usage"></summary>
+          <div class="usage-panel" role="group" aria-label="AI usage details">
+            <div class="usage-head"><strong>AI usage</strong><button type="button" id="usage-refresh">Refresh</button></div>
+            <p id="usage-status" role="status"></p>
+            <div class="usage-body"></div>
+          </div>
+        </details>
+        <span class="host"><i></i> <span>Office host</span></span>
         <details class="appearance-menu" id="appearance-menu">
           <summary aria-label="Appearance settings" title="Appearance settings">◐</summary>
           <div class="appearance-options" role="group" aria-label="Appearance">
@@ -59,6 +67,7 @@
     <script src="/question-card.js"></script>
     <script src="/automations.js"></script>
     <script src="/pager.js"></script>
+    <script src="/usage.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>

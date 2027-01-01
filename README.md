@@ -15,6 +15,8 @@ When no office is selected, CaptainAI shows an office chooser. New office setup 
 
 Use the **Appearance** button (◐) in the header to choose **System**, **Light**, or **Dark**. The choice takes effect across the office views, dialogs, and open desktop windows. System follows the device appearance. Each desktop or phone browser keeps its own choice locally.
 
+The header also shows plan usage for each of Claude, Codex and Antigravity installed on the host, as the percentage used of the session and weekly limits that the service reports. Select the meters for reset times and **Refresh**. A triangle marks 80% or more, a clock marks a figure older than 25 minutes, and a dash means no figure is available. Figures cover the whole account, including use outside CaptainAI. While a page is open, the host asks each service's own CLI at most once every ten minutes, or 30 minutes after a check that fails or reports no limits. Refresh can check again after one minute. The host keeps the result in memory and never reads your credentials. Claude's figures come from an experimental part of Claude Code and may stop working after an update.
+
 `npm run package` produces the native desktop distribution in `release/<platform>-<architecture>/`. Run it on each target operating system and architecture. Distribute the whole Windows or Linux folder. On macOS, it also creates a versioned DMG in `release/` with CaptainAI.app and an Applications shortcut. The macOS build uses local ad-hoc signing. Distribution certificates and notarization are outside this build. On Linux, run `./install-launcher.sh` from the extracted release folder to add CaptainAI to your application menu. Run it again if you move the folder.
 
 On Apple Silicon, open `release/CaptainAI-<version>-mac-arm64.dmg` and drag CaptainAI to Applications. The unpacked bundle is also available at `release/darwin-arm64/CaptainAI.app`. Build from a clean release revision before installing.
@@ -90,7 +92,7 @@ The state directory holds `offices.json` (rosters, boards, queues, questions and
 
 `npm test` compiles the TypeScript host and exercises pairing, office isolation, orchestrator protection, dispatch, context reporting, persistence and final board review using a deterministic runner. Set `CAPTAIN_TEST_CLI=1` to run that workflow through a real child process with a local fixture CLI. Both modes run without AI credentials.
 
-For display changes, run `npm run test:display` in a desktop session. It opens an isolated Electron office with sample PRs, checks Home, Tasks, Conversations, Automations, Agents, and Version Control at desktop and phone widths in light and dark mode, and writes screenshots to a temporary folder. Review the screenshots and any edited dialogs or menus in both modes.
+For display changes, run `npm run test:display` in a desktop session. It opens an isolated Electron office with sample PRs and sample AI usage, checks Home, Tasks, Conversations, Automations, Agents, and Version Control at desktop and phone widths in light and dark mode, and writes screenshots to a temporary folder. Review the screenshots and any edited dialogs or menus in both modes.
 
 ## Opening files and links
 

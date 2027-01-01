@@ -20,6 +20,22 @@ require('../dist/pull-requests').pullRequests = async () => ({
   ],
 });
 
+// This check loads the real page, so the AI services are replaced before the host starts.
+const usage = require('../dist/usage');
+const usageCalls = { Claude: 0, Codex: 0, Antigravity: 0 };
+const inHours = hours => Date.now() + hours * 3600000;
+const limit = (kind, used, hours, more = {}) => ({ kind, label: kind === 'session' ? 'Session · 5-hour' : 'Weekly',
+  short: kind === 'session' ? '5h' : 'wk', scope: '', used, resetsAt: inHours(hours), idle: false, ...more });
+const usageSample = {
+  Claude: [{ name: '', limits: [limit('session', 13, 3), limit('weekly', 3, 150),
+    limit('weekly', 0, 150, { label: 'Weekly · Example', scope: 'Example' })] }],
+  Codex: [{ name: '', limits: [limit('weekly', 2, 149)] }],
+  Antigravity: [{ name: 'Gemini Models', limits: [limit('weekly', 0, 168, { idle: true })] }],
+};
+usage.providers.installed = () => true;
+for (const engine of Object.keys(usageCalls))
+  usage.providers.readers[engine] = async () => { usageCalls[engine]++; return { groups: usageSample[engine], blocked: false }; };
+
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function waitFor(window, expression) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -209,6 +225,169 @@ async function checkAgentList(window, theme) {
   await run("document.querySelector('#toggle-roster').click(); busy = false; api().then(update)");
 }
 
+// Every part of the title bar stays inside it, in order and without overlap, and can be clicked.
+async function checkTitleBar(window, context) {
+  const state = await window.webContents.executeJavaScript(`(() => {
+    const row = document.querySelector('main > header'), bar = row.getBoundingClientRect();
+    const parts = [...row.children].map(node => ({ node, box: node.getBoundingClientRect() })).filter(part => part.box.width);
+    const summary = document.querySelector('#usage > summary'), button = summary.getBoundingClientRect();
+    const middle = button.left + button.width / 2;
+    const hits = y => summary.contains(document.elementFromPoint(middle, y));
+    let top = Math.round(button.top), bottom = Math.round(button.bottom) - 1;
+    while (hits(top - 1)) top--;
+    while (hits(bottom + 1)) bottom++;
+    return { items: summary.children.length, label: summary.getAttribute('aria-label'), height: bar.height, button: button.height,
+      touch: bottom - top + 1, overlap: parts.some((part, i) => i && part.box.left < parts[i - 1].box.right - 0.5),
+      outside: parts.some(part => part.box.left < bar.left || part.box.right > bar.right + 0.5 || part.box.top < bar.top || part.box.bottom > bar.bottom),
+      cut: summary.scrollWidth > summary.clientWidth + 1 && innerWidth > 720 || [...summary.querySelectorAll('.usage-item *')].some(node => {
+        const box = node.getBoundingClientRect(); return box.width && (box.left < button.left || box.right > button.right); }),
+      names: [...summary.querySelectorAll('strong, abbr')].filter(node => node.offsetWidth).map(node => node.textContent).join() };
+  })()`);
+  if (state.items !== 3 || state.overlap || state.outside || state.cut || state.touch < (context.size === 'phone' ? 44 : 34))
+    throw Error('Usage meters do not fit the title bar: ' + JSON.stringify({ ...context, state }));
+  return state;
+}
+
+// Walk the meters through every state, with their details open, then through narrow title bars.
+async function checkUsage(window, size, theme) {
+  const run = code => window.webContents.executeJavaScript(code);
+  const check = (ok, what, detail) => { if (!ok) throw Error(what + ': ' + JSON.stringify({ size, theme, detail })); };
+  const key = async (name, code) => {
+    for (const type of ['rawKeyDown', 'keyUp']) await window.webContents.debugger.sendCommand('Input.dispatchKeyEvent',
+      { type, key: name, code: name, windowsVirtualKeyCode: code, ...(name === 'Enter' && type === 'rawKeyDown' ? { type: 'keyDown', text: '\r' } : {}) });
+    await pause(40);
+  };
+  // Later answers come from a sample in the page instead of the host's shared result.
+  await run(`(() => {
+    window.realFetch ??= window.fetch;
+    window.fetch = (url, options) => String(url).startsWith('/api/usage')
+      ? Promise.resolve(new Response(JSON.stringify(window.usageSample))) : window.realFetch(url, options);
+  })()`);
+  const service = (name, short, groups, more = {}) => ({ id: name.toLowerCase(), name, short, state: 'ok',
+    checkedAt: Date.now() - 120000, stale: false, blocked: false, message: '', groups, ...more });
+  const both = (session, weekly) => [{ name: '', limits: [limit('session', session, 2), limit('weekly', weekly, 90)] }];
+  const show = async (services, checking = false) => {
+    await run('window.usageSample = ' + JSON.stringify({ now: Date.now(), checking, services }) + '; CaptainUsage.poll()');
+    return run(`({ text: document.querySelector('#usage > summary').innerText, body: document.querySelector('.usage-body').innerText,
+      label: document.querySelector('#usage > summary').getAttribute('aria-label'),
+      icons: document.querySelectorAll('#usage > summary svg').length,
+      levels: [...document.querySelectorAll('#usage > summary .usage-bar')].map(node => node.classList[1] || '').join() })`);
+  };
+  const shot = async name => { await pause(120); await screenshot(window, size + '-' + theme + '-usage-' + name); };
+  const open = value => run("document.querySelector('#usage').open = " + value);
+  const claude = service('Claude', 'Cl', usageSample.Claude), codex = service('Codex', 'Cx', usageSample.Codex),
+    antigravity = service('Antigravity', 'Ag', usageSample.Antigravity);
+  const desktop = size === 'desktop';
+
+  // Keyboard: open, read, close, and keep focus and place while the figures change.
+  await show([claude, codex, antigravity]);
+  await run("document.querySelector('#usage > summary').focus()");
+  await key('Enter', 13);
+  check(await run("document.querySelector('#usage').open"), 'Enter did not open the usage details');
+  await key('Tab', 9);
+  check(await run("document.activeElement.id === 'usage-refresh'"), 'Tab did not reach Refresh');
+  let state = await show([service('Claude', 'Cl', both(14, 4)), codex, antigravity]);
+  check(/14% used/.test(state.body) && await run("document.querySelector('#usage').open && document.activeElement.id === 'usage-refresh'"),
+    'An update moved focus or closed the details', state);
+  await key('Escape', 27);
+  check(await run("!document.querySelector('#usage').open && document.activeElement === document.querySelector('#usage > summary')"),
+    'Escape did not close the details and return focus');
+  await run("document.querySelector('#appearance-menu').open = true");
+  await pause(40);
+  await open(true);
+  await pause(40);
+  check(await run("!document.querySelector('#appearance-menu').open"), 'Both title bar menus stayed open');
+
+  const states = [
+    ['normal', [claude, codex, antigravity], s => s.icons === 0 && s.levels === ',,,' && /Starts when next used/.test(s.body) &&
+      /Codex reports only a weekly limit/.test(s.body) && /Claude session 13 percent used, weekly 3 percent used/.test(s.label)],
+    ['warning', [service('Claude', 'Cl', both(88, 47)), service('Codex', 'Cx', [{ name: '', limits: [limit('weekly', 2, 149),
+      limit('other', 95, 720, { label: '30-day', short: '30d' })] }]), service('Antigravity', 'Ag', [{ name: 'Gemini Models', limits: [limit('weekly', 10, 90),
+      limit('weekly', 83, 90, { scope: 'Example', label: 'Weekly · Example' })] }])],
+      s => s.icons === 3 && s.levels === 'warn,,,' && s.text.includes('88%') === desktop && !s.text.includes('95%') && /30-day 95 percent/.test(s.label) && !s.text.includes('83%') && /Example 83 percent/.test(s.label)],
+    ['full', [service('Claude', 'Cl', both(100, 91)), service('Codex', 'Cx', usageSample.Codex, { blocked: true }), service('Antigravity', 'Ag', both(81, 83))],
+      s => s.icons === 3 && s.levels === 'full,warn,,warn,warn' && /Claude limit reached/.test(s.label) && /Codex reports that a limit/.test(s.body)],
+    ['missing', [service('Claude', 'Cl', both(95, 20), { checkedAt: Date.now() - 3 * 3600000 - 60000 }),
+      service('Codex', 'Cx', [], { state: 'unavailable', checkedAt: null, message: 'No limits reported. Codex may be signed out or using an API key.' }),
+      service('Antigravity', 'Ag', [{ name: 'Gemini Models', limits: [limit('session', 90, -0.1), limit('weekly', 20, 90)] }])],
+      s => s.icons === 1 && s.levels === 'stale,stale,none,' && s.text.includes('3h') === desktop && s.text.includes('—') && /Out of date/.test(s.body) &&
+        /Codex may be signed out/.test(s.body) && /reset time has passed/.test(s.body) && !/90%/.test(s.body + s.text) && /Claude out of date/.test(s.label) && /Codex unavailable/.test(s.label)],
+    ['failed', [service('Claude', 'Cl', [], { state: 'failed', checkedAt: null, message: "The last check didn't finish." }), codex,
+      service('Antigravity', 'Ag', [], { state: 'checking', checkedAt: null })],
+      s => s.levels === ',none,none' && /didn't finish/.test(s.body) && /Checking/.test(s.body)],
+  ];
+  for (const [name, services, expected] of states) {
+    state = await show(services);
+    check(expected(state), 'Unexpected usage state ' + name, state);
+    await checkTitleBar(window, { size, theme, state: name });
+    const panel = await run(`(() => {
+      const panel = document.querySelector('.usage-panel'), box = panel.getBoundingClientRect(), body = document.querySelector('.usage-body');
+      body.scrollTop = 1e6;
+      const last = body.lastElementChild.getBoundingClientRect(), refresh = document.querySelector('#usage-refresh').getBoundingClientRect();
+      const inside = box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight;
+      const reachable = [[box.left + 20, last.bottom - 4], [refresh.left + 9, refresh.top + 9]].every(([x, y]) => panel.contains(document.elementFromPoint(x, y)));
+      const wide = body.scrollWidth > body.clientWidth;
+      body.scrollTop = 0;
+      return { inside, reachable, wide, refresh: refresh.height, box: [box.left, box.top, box.right, box.bottom].map(Math.round) };
+    })()`);
+    check(panel.inside && panel.reachable && !panel.wide && (desktop || panel.refresh >= 44), 'Usage details are out of reach in ' + name, panel);
+    await shot(name);
+  }
+  // A name from a service is text, never markup.
+  state = await show([service('Claude', 'Cl', [{ name: '<img src=x>', limits: [limit('weekly', 5, 9)] }]), codex, antigravity]);
+  check(state.body.includes('<img src=x>') && await run("!document.querySelector('.usage-body img')"), 'A provider name was not escaped', state);
+  state = await show([claude, codex, antigravity], true);
+  check(await run("document.querySelector('#usage-refresh').textContent === 'Checking…'"), 'Refresh does not show a running check');
+  await show([claude, codex, antigravity]);
+  check(await run("document.querySelector('#usage-status').textContent === 'Check finished.'"), 'The finished check was not announced');
+  await open(false);
+
+  // Names shorten instead of pushing anything out, at the widths where the short form takes over.
+  const names = await run("[document.querySelector('#crumb').textContent, document.querySelector('#page').textContent]");
+  const rename = (office, page) => run(`document.querySelector('#crumb').textContent = ${JSON.stringify(office)}; document.querySelector('#page').textContent = ${JSON.stringify(page)}`);
+  const resize = (width, height = 800) => window.webContents.debugger.sendCommand('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false });
+  await show(states[2][1]);
+  for (const [width, nav] of desktop ? [[1280], [1100], [1085], [1084], [1083], [1000], [724], [1000, 560], [910, 560]] : [[320], [360], [390], [720]]) {
+    await resize(width);
+    if (nav) {
+      await pause(100); // The page restores the saved menu width when its window changes size.
+      await run("document.body.style.setProperty('--nav-width', '" + nav + "px')");
+      check(await run("document.querySelector('main > header').clientWidth") === width - nav, 'The side menu did not widen', { width, nav });
+    }
+    for (const [office, page] of [names, ['An office with a very long name '.repeat(3), 'A specialist with a long name '.repeat(3)]]) {
+      await rename(office, page);
+      await pause(30);
+      state = await checkTitleBar(window, { size, theme, width, nav });
+      const short = desktop && !nav && width >= 1085 ? 'Claude,Codex,Antigravity' : 'Cl,Cx,Ag';
+      check(state.names === short, 'Service names do not match the width', { width, nav, state });
+    }
+    if (theme === 'light' ? width !== 1100 : width === 1084) await shot('width-' + width + (nav ? '-wide-menu' : ''));
+    if (nav) await run("document.body.style.setProperty('--nav-width', '224px')");
+  }
+  await rename(...names);
+  // In a short window the details still fit, above the bar if need be, and the keyboard can scroll them.
+  await resize(desktop ? 1280 : 390, 480);
+  await open(true);
+  await pause(60);
+  await run("document.querySelector('#usage-refresh').focus()");
+  await key('Tab', 9);
+  await key('End', 35);
+  await pause(300);
+  state = await run(`(() => {
+    const box = document.querySelector('.usage-panel').getBoundingClientRect(), body = document.querySelector('.usage-body');
+    const last = body.lastElementChild.getBoundingClientRect();
+    return { top: box.top, bottom: box.bottom, height: innerHeight, scrolled: body.scrollTop, focused: document.activeElement === body,
+      last: body.contains(document.elementFromPoint(last.left + 9, last.bottom - 4)) };
+  })()`);
+  check(state.top >= 0 && state.bottom <= state.height && state.focused && state.scrolled && state.last, 'Usage details do not fit a short window', state);
+  await shot('short');
+  await open(false);
+  await window.webContents.debugger.sendCommand('Emulation.clearDeviceMetricsOverride');
+  state = await show([]);
+  check(await run("document.querySelector('#usage').hidden"), 'The meters show with no service installed', state);
+  await run('window.fetch = window.realFetch; CaptainUsage.poll()');
+}
+
 // Only a completed check counts as a pass. app.quit() would exit 0 even after a failure.
 let host, window, exitCode = 1;
 function finish() {
@@ -263,6 +442,8 @@ app.whenReady().then(async () => {
     window.webContents.debugger.attach();
     await window.loadURL(origin + '/?office=' + office.ID + '#desktop=' + token);
     await waitFor(window, "!!document.querySelector('[data-page=\"Version Control\"]')");
+    await waitFor(window, "document.querySelectorAll('#usage .usage-item').length === 3");
+    await waitFor(window, "/Claude session 13 percent used/.test(document.querySelector('#usage > summary').getAttribute('aria-label'))");
 
     for (const [size, width, height] of [['desktop', 1280, 850], ['phone', 390, 844]]) {
       window.setContentSize(width, height);
@@ -344,11 +525,14 @@ app.whenReady().then(async () => {
           const header = await window.webContents.executeJavaScript(`(() => {
             const row = document.querySelector('main > header');
             const crumb = document.querySelector('#crumb');
-            return { inset: crumb.getBoundingClientRect().left - row.getBoundingClientRect().left,
-              font: getComputedStyle(crumb).fontSize, gap: getComputedStyle(row).columnGap };
+            // Phones leave out the office name, so the page name comes first.
+            const first = [crumb, document.querySelector('#page')].find(node => node.offsetWidth);
+            return { inset: first.getBoundingClientRect().left - row.getBoundingClientRect().left,
+              font: getComputedStyle(first).fontSize, gap: getComputedStyle(row).columnGap };
           })()`);
-          if (header.inset !== 12 || header.font !== '12px' || header.gap !== '13px')
+          if (header.inset !== 12 || header.font !== '12px' || header.gap !== (size === 'phone' ? '7px' : '13px'))
             throw Error('Breadcrumb spacing or text differs from Home: ' + JSON.stringify({ size, theme, page, header }));
+          await checkTitleBar(window, { size, theme, page });
           if (page === 'Version Control' && state.prBackground !==
               (theme === 'dark' ? 'rgb(32, 42, 40)' : 'rgb(255, 255, 255)'))
             throw Error('PR list did not change theme: ' + JSON.stringify({ size, theme, state }));
@@ -357,6 +541,7 @@ app.whenReady().then(async () => {
             await pause(240);
             await screenshot(window, size + '-' + theme + '-' + page.toLowerCase().replace(' ', '-'));
           }
+          if (page === 'Home') await checkUsage(window, size, theme);
           if (page === 'Home' || page === 'Conversations') await window.webContents.executeJavaScript('busy = false; api().then(update)');
           if (page === 'Tasks') await checkTasks(window, size, theme);
           if (page === 'Agents' && size === 'desktop') await checkAgentList(window, theme);
@@ -397,6 +582,8 @@ app.whenReady().then(async () => {
         }
       }
     }
+    if (Object.values(usageCalls).some(count => count !== 1))
+      throw Error('Each service should be checked once: ' + JSON.stringify(usageCalls));
     console.log('Display screenshots: ' + output);
     exitCode = 0;
   } catch (error) {

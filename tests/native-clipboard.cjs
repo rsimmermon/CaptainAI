@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+// Starting the app must not ask the real AI services for usage.
+require('../dist/usage').providers.installed = () => false;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-native-paste-'));
 app.setPath('userData', tmp);
 process.env.CAPTAIN_DATA = tmp;

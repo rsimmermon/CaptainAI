@@ -11,6 +11,7 @@ import { Offices } from './office';
 import { launchPreview, type Runner } from './runner';
 import { fingerprint } from './sessions';
 import { pullRequests } from './pull-requests';
+import { Usage } from './usage';
 
 const web = resolve(__dirname, '../web');
 const files: Record<string, string> = {
@@ -23,6 +24,7 @@ const files: Record<string, string> = {
   'question-card.js': 'text/javascript',
   'automations.js': 'text/javascript',
   'pager.js': 'text/javascript',
+  'usage.js': 'text/javascript',
   'app.js': 'text/javascript',
   'markdown.js': 'text/javascript',
   'katex.min.js': 'text/javascript',
@@ -68,6 +70,7 @@ export async function startHost(options: HostOptions, runner?: Runner) {
   let offices: Offices;
   let catalog: ReturnType<typeof discoverEngines> | undefined;
   let refreshed = 0;
+  const usage = new Usage(join(options.dir, 'usage'));
   function getCatalog() {
     if (!catalog || Date.now() - refreshed > 30000) {
       refreshed = Date.now();
@@ -168,6 +171,12 @@ export async function startHost(options: HostOptions, runner?: Runner) {
         }
         if (path === '/api/engines' && req.method === 'GET') {
           res.end(JSON.stringify(await getCatalog()));
+          return;
+        }
+        if (path === '/api/usage' && (req.method === 'GET' || req.method === 'POST')) {
+          // A post is the operator's Refresh. Neither waits for the services to answer.
+          if (req.method === 'POST') await body(req);
+          res.end(JSON.stringify(usage.view(req.method === 'POST')));
           return;
         }
         if (path === '/api/pull-requests' && req.method === 'GET') {
@@ -342,6 +351,7 @@ export async function startHost(options: HostOptions, runner?: Runner) {
     }),
     close: () => {
       offices.stop();
+      usage.close();
       server.close();
       server.closeAllConnections();
       unlock();

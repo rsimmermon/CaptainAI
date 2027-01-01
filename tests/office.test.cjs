@@ -5,6 +5,11 @@ const path = require('node:path');
 const os = require('node:os');
 const { startHost } = require('../dist/host');
 const { commandFor } = require('../dist/runner');
+const usage = require('../dist/usage');
+// No test may ask a real service for usage. A test that needs a reader supplies its own.
+usage.providers.installed = () => false;
+for (const engine of ['Claude', 'Codex', 'Antigravity'])
+  usage.providers.readers[engine] = () => { throw Error('A test tried to contact ' + engine + '.'); };
 function savedInbox(dir) {
   const folder = path.join(dir, 'history');
   return fs.readdirSync(folder).flatMap((name) => {
@@ -3622,4 +3627,447 @@ test('a human answer after stopping worker question triage resumes that worker o
   assert.equal(o.Questions[0].Delivery, 'delivered');
   assert.equal(o.Tasks[0].Status, 'In-Progress');
   assert.equal(o.Tasks[0].Stopped, undefined);
+});
+
+// Invented values in the shapes the services use, with private fields that must never be passed on.
+const secretText = 'person@example.test', account = 'account-7781', planName = 'plan-secret';
+const claudeReply = (limits) => ({ type: 'assistant', message: { model: '<synthetic>' }, account: secretText,
+  usage_report: { plan: planName, session: { cost: 12 }, rate_limits: { extra_usage: { spent: 99 }, limits } } });
+const claudeLimits = [
+  { kind: 'session', percent: 42, resets_at: '2030-01-02T00:00:00+00:00', scope: null },
+  { kind: 'weekly_all', percent: 61, resets_at: '2030-01-08T02:00:00+00:00', scope: null },
+  { kind: 'weekly_scoped', percent: 83, resets_at: null, scope: { model: { display_name: 'Example' }, surface: null } },
+];
+const codexReply = (codex, more = {}, rest = {}) => ({ accountId: account, planType: planName, credits: { balance: 5 },
+  ordinaryUsageAllowed: true, rateLimitsByLimitId: { codex: { limitId: 'codex', rateLimitReachedType: null,
+    spendControlReached: false, ...codex }, ...more }, ...rest });
+const codexWindow = (usedPercent, windowDurationMins, resetsAt = 1893974400) => ({ usedPercent, windowDurationMins, resetsAt });
+const antigravityReply = (...groups) => ({ status: 'SUCCESS', account: secretText, response: 'Plan ' + planName,
+  command: { name: 'usage', data: { groups } } });
+const geminiWeekly = { id: 'gemini-weekly', name: 'Weekly', description: secretText, window: 'weekly',
+  remaining_fraction: 0.7, reset_time: '2030-01-08T19:54:17Z' };
+const brief = (reading) => reading.groups.flatMap((group) => group.limits.map((limit) => [limit.kind, limit.label, limit.used]));
+
+test('usage replies are read by kind and window length, whatever their order', () => {
+  assert.deepEqual(brief(usage.parseClaude(claudeReply(claudeLimits))), [
+    ['session', 'Session · 5-hour', 42], ['weekly', 'Weekly', 61], ['weekly', 'Weekly · Example', 83]]);
+  assert.equal(usage.parseClaude(claudeReply(claudeLimits)).groups[0].limits[2].resetsAt, null);
+  assert.deepEqual(brief(usage.parseClaude(claudeReply([{ kind: 'new_kind', percent: 5 }]))), [['other', 'Other limit', 5]]);
+  // Codex can report the weekly limit first, with no session limit at all.
+  const weekly = usage.parseCodex(codexReply({ primary: codexWindow(35, 10080), secondary: null }));
+  assert.deepEqual(brief(weekly), [['weekly', 'Weekly', 35]]);
+  assert.equal(weekly.groups[0].limits[0].resetsAt, 1893974400000);
+  assert.equal(weekly.blocked, false);
+  assert.deepEqual(brief(usage.parseCodex(codexReply({ primary: codexWindow(1, 300), secondary: codexWindow(2, 10080) },
+    { other: { limitName: 'Review', primary: codexWindow(90, 43200), secondary: null } }))), [
+    ['session', 'Session · 5-hour', 1], ['weekly', 'Weekly', 2], ['other', '30-day · Review', 90]]);
+  assert.deepEqual(brief(usage.parseCodex({ rateLimits: { primary: codexWindow(7, null), secondary: null } })), [['other', 'Other limit', 7]]);
+  for (const [limit, rest] of [[{ rateLimitReachedType: 'primary' }], [{ spendControlReached: true }], [{}, { ordinaryUsageAllowed: false }]])
+    assert.equal(usage.parseCodex(codexReply({ primary: codexWindow(35, 10080), ...limit }, {}, rest)).blocked, true);
+  const two = usage.parseAntigravity(antigravityReply({ name: 'Gemini Models', buckets: [geminiWeekly,
+    { window: '5h', remaining_fraction: 0.25 }, { window: 'weekly', disabled: true, remaining_fraction: 0 }] },
+  { name: 'Other Models', buckets: [{ id: 'x-weekly' }, { window: 'monthly', remaining_fraction: 1 }] }));
+  assert.deepEqual(two.groups.map((group) => group.name), ['Gemini Models', 'Other Models']);
+  assert.deepEqual(brief(two), [['weekly', 'Weekly', 30], ['session', 'Session · 5-hour', 75], ['weekly', 'Weekly', null], ['other', 'monthly', 0]]);
+});
+
+test('usage percentages never round up to a full limit, and malformed replies give no figure', () => {
+  const left = (remaining_fraction) => usage.parseAntigravity(antigravityReply({ name: 'A', buckets: [{ ...geminiWeekly, remaining_fraction }] }))
+    .groups[0].limits[0].used;
+  assert.deepEqual([0.996, 0.004, 0, 1, 2, -1].map(left), [0, 99, 100, 0, 0, 100]);
+  for (const value of [NaN, '0.5', null, undefined]) assert.equal(left(value), null);
+  assert.equal(usage.parseCodex(codexReply({ primary: codexWindow(35, 10080, 1e13) })).groups[0].limits[0].resetsAt, null);
+  assert.equal(brief(usage.parseClaude(claudeReply([{ kind: 'session', percent: '42', resets_at: 'soon' }])))[0][2], null);
+  for (const reply of [{}, null, { usage_report: null }, claudeReply(null), claudeReply([]), claudeReply([null])])
+    assert.equal(usage.parseClaude(reply), undefined);
+  for (const reply of [{}, null, codexReply({ primary: null, secondary: null }), { rateLimits: 'none' }]) assert.equal(usage.parseCodex(reply), undefined);
+  for (const reply of [{}, null, antigravityReply(), antigravityReply({ name: 'Empty', buckets: 'none' }, null)])
+    assert.equal(usage.parseAntigravity(reply), undefined);
+  assert.throws(() => usage.parseClaude(claudeReply('none')));
+  assert.throws(() => usage.parseAntigravity({ command: { data: { groups: {} } } }));
+  // Names come from the provider, so they are shortened and anything like an address is dropped.
+  const named = (name) => usage.parseAntigravity(antigravityReply({ name, buckets: [geminiWeekly] })).groups[0].name;
+  assert.equal(named(secretText), '');
+  assert.equal(named('A\u0000\u202eB' + 'x'.repeat(60)), 'AB' + 'x'.repeat(38));
+  // An untouched limit whose reset is a full window away has not started yet.
+  const now = Date.parse('2030-01-01T19:54:00Z');
+  const fresh = (reset_time, remaining_fraction = 1) => usage.parseAntigravity(antigravityReply({ name: 'A',
+    buckets: [{ ...geminiWeekly, remaining_fraction, reset_time }] }), now).groups[0].limits[0].idle;
+  assert.deepEqual([fresh('2030-01-08T19:54:17Z'), fresh('2030-01-08T10:00:00Z'), fresh('2030-01-08T19:54:17Z', 0.9)], [true, false, false]);
+});
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+// Supply fake services for one test, and put the refusing ones back afterwards.
+function fakeUsage(t, readers) {
+  const saved = { installed: usage.providers.installed, readers: { ...usage.providers.readers } };
+  const calls = {};
+  usage.providers.installed = (engine) => engine in readers;
+  for (const [engine, read] of Object.entries(readers)) {
+    calls[engine] = 0;
+    usage.providers.readers[engine] = async (...args) => { calls[engine]++; return read(...args); };
+  }
+  t.after(() => { usage.providers.installed = saved.installed; Object.assign(usage.providers.readers, saved.readers); });
+  return calls;
+}
+
+test('usage checks follow the page: ten minutes apart, thirty after a failure, refresh once a minute', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-usage-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const minute = 60_000, start = Date.parse('2030-01-01T00:00:00Z');
+  let now = start, answer = () => usage.parseCodex(codexReply({ primary: codexWindow(35, 10080, (start + 200 * minute) / 1000), secondary: null }), now);
+  const calls = fakeUsage(t, { Codex: () => answer() });
+  const service = new usage.Usage(path.join(dir, 'usage'), () => now);
+  const at = async (minutes, refresh) => { now = start + minutes * minute; service.view(refresh); await settle(); return service.view().services[0]; };
+  await settle();
+  assert.equal(calls.Codex, 0, 'nothing runs before a page asks');
+  const first = service.view();
+  assert.equal(first.checking, true);
+  assert.equal(first.services[0].state, 'checking');
+  for (let i = 0; i < 5; i++) service.view(i % 2 === 0);
+  await settle();
+  assert.equal(calls.Codex, 1, 'several pages share one check');
+  assert.equal(service.view().services[0].groups[0].limits[0].used, 35);
+  await at(9.9);
+  assert.equal(calls.Codex, 1);
+  await at(0.9, true);
+  assert.equal(calls.Codex, 1, 'refresh waits a minute');
+  await at(1, true);
+  assert.equal(calls.Codex, 2);
+  await at(10.9);
+  assert.equal(calls.Codex, 2);
+  await at(11);
+  assert.equal(calls.Codex, 3);
+  // No page asks for hours: no check happens, and the old figure is marked when one returns.
+  now = start + 11 * minute + 25 * minute;
+  answer = () => { throw Error(secretText); };
+  assert.equal(service.view().services[0].stale, false);
+  await settle();
+  assert.equal(calls.Codex, 4);
+  const failed = service.view().services[0];
+  assert.deepEqual([failed.state, failed.message, failed.groups.length], ['failed', "The last check didn't finish.", 1]);
+  const late = await at(37);
+  assert.deepEqual([late.stale, late.groups], [true, []], 'a failed service shows a dash once its figure is out of date');
+  await at(65.9);
+  assert.equal(calls.Codex, 4, 'a failure waits thirty minutes');
+  answer = () => undefined;
+  const none = await at(66);
+  assert.equal(calls.Codex, 5);
+  assert.deepEqual([none.state, none.checkedAt, none.groups], ['unavailable', null, []]);
+  assert.match(none.message, /may be signed out or using an API key/);
+  await at(95.9);
+  assert.equal(calls.Codex, 5);
+  answer = () => usage.parseCodex(codexReply({ primary: codexWindow(100, 10080, (start + 200 * minute) / 1000), rateLimitReachedType: 'primary' }), now);
+  assert.equal((await at(96)).blocked, true);
+  await at(195);
+  assert.equal(calls.Codex, 7);
+  const reset = await at(200);
+  assert.equal(calls.Codex, 7);
+  assert.deepEqual([reset.groups[0].limits[0].used, reset.blocked], [null, false], 'a passed reset hides the old figure');
+  now = start + 300 * minute;
+  answer = () => new Promise(() => {});
+  const old = service.view();
+  assert.deepEqual([old.checking, old.services[0].stale, old.services[0].groups.length], [true, true, 1]);
+});
+
+test('a clock moving back still checks once without repeating', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-usage-clock-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const minute = 60_000, start = Date.parse('2030-01-01T01:00:00Z');
+  let now = start;
+  let fails = false;
+  const calls = fakeUsage(t, { Codex: () => {
+    if (fails) throw Error('offline');
+    return usage.parseCodex(codexReply({ primary: codexWindow(20, 10080), secondary: null }), now);
+  } });
+  const service = new usage.Usage(path.join(dir, 'usage'), () => now);
+  service.view();
+  await settle();
+  assert.equal(calls.Codex, 1);
+  // Automatic check after the clock moves back.
+  now = start - 30 * minute;
+  service.view();
+  await settle();
+  assert.equal(calls.Codex, 2, 'an earlier clock triggers one automatic check');
+  service.view();
+  await settle();
+  assert.equal(calls.Codex, 2, 'it does not repeat immediately');
+  now = start - 20.1 * minute;
+  service.view();
+  await settle();
+  assert.equal(calls.Codex, 2, 'normal 10-minute wait applies after recovery');
+  now = start - 20 * minute;
+  service.view();
+  await settle();
+  assert.equal(calls.Codex, 3);
+  // Refresh after the clock moves back.
+  now = start - 50 * minute;
+  service.view(true);
+  await settle();
+  assert.equal(calls.Codex, 4, 'an earlier clock allows Refresh');
+  service.view(true);
+  await settle();
+  assert.equal(calls.Codex, 4, 'Refresh does not repeat immediately');
+  now = start - 49.1 * minute;
+  service.view(true);
+  await settle();
+  assert.equal(calls.Codex, 4, 'normal 1-minute Refresh wait applies after recovery');
+  now = start - 49 * minute;
+  service.view(true);
+  await settle();
+  assert.equal(calls.Codex, 5);
+  // A check that fails after the clock moves back still waits thirty minutes.
+  fails = true;
+  for (const [minutes, count] of [[-90, 6], [-90, 6], [-60.1, 6], [-60, 7]]) {
+    now = start + minutes * minute;
+    service.view();
+    await settle();
+    assert.equal(calls.Codex, count, 'after a failure, at ' + minutes + ' minutes');
+  }
+});
+
+test('the usage address needs a sign-in and returns only the allowed fields', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-usage-api-'));
+  const logged = [];
+  for (const method of ['log', 'warn', 'error']) t.mock.method(console, method, (...args) => logged.push(args.join(' ')));
+  const calls = fakeUsage(t, {
+    Claude: () => usage.parseClaude(claudeReply(claudeLimits)),
+    Codex: () => usage.parseCodex(codexReply({ primary: codexWindow(35, 10080), secondary: null })),
+    Antigravity: () => { throw Error(secretText + account); },
+  });
+  const h = await startHost({ dir, root: dir, port: 0 });
+  t.after(() => { h.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const [origin, token] = h.url.split('/#desktop=');
+  const ask = (key, method = 'GET') => fetch(origin + '/api/usage', { method,
+    headers: key ? { Authorization: 'Bearer ' + key } : {}, body: method === 'POST' ? '{}' : undefined });
+  for (const method of ['GET', 'POST']) for (const key of ['', 'wrong']) assert.equal((await ask(key, method)).status, 401);
+  assert.deepEqual(calls, { Claude: 0, Codex: 0, Antigravity: 0 }, 'a refused request starts nothing');
+  const post = (route, body, key) => fetch(origin + route, { method: 'POST', body: JSON.stringify(body),
+    headers: key ? { Authorization: 'Bearer ' + key } : {} });
+  const { code } = await (await post('/api/pair', {}, token)).json();
+  const phone = (await (await post('/api/redeem', { code })).json()).token;
+  await Promise.all([ask(token), ask(phone), ask(token, 'POST'), ask(phone, 'POST')]);
+  const response = await ask(phone);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const text = await response.text(), reply = JSON.parse(text);
+  assert.deepEqual(calls, { Claude: 1, Codex: 1, Antigravity: 1 });
+  assert.deepEqual(reply.services.map((s) => [s.id, s.state]), [['claude', 'ok'], ['codex', 'ok'], ['antigravity', 'failed']]);
+  const keys = (rows) => [...new Set(rows.flatMap(Object.keys))].sort();
+  assert.deepEqual(keys([reply]), ['checking', 'now', 'services']);
+  assert.deepEqual(keys(reply.services), ['blocked', 'checkedAt', 'groups', 'id', 'message', 'name', 'short', 'stale', 'state']);
+  const groups = reply.services.flatMap((s) => s.groups);
+  assert.deepEqual(keys(groups), ['limits', 'name']);
+  assert.deepEqual(keys(groups.flatMap((g) => g.limits)), ['idle', 'kind', 'label', 'resetsAt', 'scope', 'short', 'used']);
+  for (const secret of [secretText, account, planName, 'synthetic', 'credits', 'spent'])
+    assert.ok(!text.includes(secret) && !logged.join().includes(secret), secret);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'usage')), [], 'nothing is saved');
+  // Nothing is shown for a program that is not installed.
+  usage.providers.installed = () => false;
+  assert.deepEqual(new usage.Usage(dir).view().services, []);
+});
+
+// A stand-in for each service's program. It records its process ID, arguments and input.
+const standIn = `
+const fs = require('node:fs'), [log, mode, ...args] = process.argv.slice(1);
+const note = (text) => fs.appendFileSync(log, text + '\\n');
+note('pid ' + process.pid); note('args ' + JSON.stringify(args));
+const say = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+if (mode === 'hang' || mode === 'stay') {
+  const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
+  note('pid ' + child.pid); setInterval(() => {}, 1000);
+}
+if (mode === 'exit') process.exit(3);
+if (mode === 'print') { process.stdout.write(process.env.USAGE_REPLY); }
+else if (mode === 'flood') setInterval(() => process.stdout.write('x'.repeat(65536)), 1);
+else require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  note('in ' + line);
+  if (mode === 'hang') return;
+  const message = JSON.parse(line);
+  if (message.method === 'initialize') { say({ method: 'notice' }); say({ id: 1, result: {} }); }
+  else if (message.id === 2 || message.type === 'user') { process.stdout.write('not json\\n'); say(JSON.parse(process.env.USAGE_REPLY)); }
+});`;
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+async function ended(log) {
+  const pids = fs.readFileSync(log, 'utf8').split('\n').filter((line) => line.startsWith('pid ')).map((line) => Number(line.slice(4)));
+  assert.ok(pids.length);
+  for (let i = 0; i < 100 && pids.some(alive); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  return !pids.some(alive);
+}
+
+test('usage programs are asked once, and every process ends after a reply, a failure, a time limit or a close', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-usage-cli-'));
+  t.after(() => { delete process.env.USAGE_REPLY; fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  let count = 0;
+  const run = (read, mode, reply, { signal = new AbortController().signal, timeout = 15000 } = {}) => {
+    const log = path.join(dir, 'log-' + count++);
+    process.env.USAGE_REPLY = typeof reply === 'string' ? reply : JSON.stringify(reply);
+    const result = read({ executable: process.execPath, args: ['-e', standIn, '--', log, mode] }, dir, signal, timeout);
+    result.catch(() => {}); // Several run at once, and each is checked below.
+    return { result, log, text: () => fs.readFileSync(log, 'utf8') };
+  };
+  const { readClaude, readCodex, readAntigravity } = usage;
+
+  const claude = run(readClaude, 'reply', claudeReply(claudeLimits));
+  assert.equal((await claude.result).groups[0].limits.length, 3);
+  assert.match(claude.text(), /"--safe-mode","--no-session-persistence"/);
+  assert.deepEqual(claude.text().split('\n').filter((line) => line.startsWith('in ')).map((line) => JSON.parse(line.slice(3)).message.content[0].text), ['/usage']);
+  const codex = run(readCodex, 'reply', { id: 2, result: codexReply({ primary: codexWindow(35, 10080), secondary: null }) });
+  assert.deepEqual(brief(await codex.result), [['weekly', 'Weekly', 35]]);
+  assert.deepEqual(codex.text().split('\n').filter((line) => line.startsWith('in ')).map((line) => JSON.parse(line.slice(3)).method),
+    ['initialize', 'initialized', 'account/rateLimits/read']);
+  const agy = run(readAntigravity, 'print', antigravityReply({ name: 'Gemini Models', buckets: [geminiWeekly] }));
+  assert.deepEqual(brief(await agy.result), [['weekly', 'Weekly', 30]]);
+  assert.match(agy.text(), /args \["usage","--json"\]/);
+  const refused = run(readCodex, 'reply', { id: 2, error: { message: secretText } });
+  assert.equal(await refused.result, undefined);
+  const signedOut = run(readClaude, 'reply', { type: 'result' });
+  assert.equal(await signedOut.result, undefined);
+
+  // A reply from a model means the check is spending the operator's allowance, so it stops.
+  const model = run(readClaude, 'stay', { type: 'assistant', message: { model: 'real-model' }, usage_report: {} });
+  const badJson = run(readAntigravity, 'print', 'not json');
+  const crashed = run(readCodex, 'exit', {});
+  const hung = run(readClaude, 'hang', {}, { timeout: 1500 });
+  const flood = run(readAntigravity, 'flood', {});
+  const missing = readCodex({ executable: path.join(dir, 'absent-program'), args: [] }, dir, new AbortController().signal);
+  missing.catch(() => {});
+  await assert.rejects(model.result, /A model answered/);
+  await assert.rejects(badJson.result);
+  await assert.rejects(crashed.result, /without a reply/);
+  await assert.rejects(hung.result, /too long/);
+  await assert.rejects(flood.result, /reply was too long/);
+  await assert.rejects(missing);
+  // A program that answers but stays open is ended too.
+  const stays = run(readClaude, 'stay', claudeReply(claudeLimits));
+  await stays.result;
+  const closing = new AbortController();
+  const open = run(readCodex, 'hang', {}, { signal: closing.signal });
+  const lingering = run(readClaude, 'stay', claudeReply(claudeLimits), { signal: closing.signal });
+  await lingering.result;
+  for (let i = 0; i < 100 && !(fs.existsSync(open.log) && /in /.test(open.text())); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  closing.abort();
+  await assert.rejects(open.result, /closing/);
+  for (const [name, job] of Object.entries({ claude, codex, agy, refused, signedOut, model, badJson, crashed, hung, flood, stays, open, lingering }))
+    assert.ok(await ended(job.log), name + ' left a process running');
+});
+
+test('closing the host stops a usage check', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-usage-close-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let signal;
+  fakeUsage(t, { Claude: (_cwd, given) => { signal = given; return new Promise(() => {}); } });
+  const h = await startHost({ dir, root: dir, port: 0 });
+  const [origin, token] = h.url.split('/#desktop=');
+  await fetch(origin + '/api/usage', { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(signal.aborted, false);
+  h.close();
+  assert.equal(signal.aborted, true);
+});
+
+test('a page asks for usage only while it is visible, and ages its figures without the host', async () => {
+  const nodes = {}, events = {};
+  let now = Date.parse('2030-01-01T00:00:00Z'), tick, online = true, checking = false;
+  const requests = [];
+  const element = () => ({ attributes: {}, innerHTML: '', textContent: '', addEventListener() {}, contains: () => false,
+    setAttribute(name, value) { this.attributes[name] = value; } });
+  const document = { hidden: true, querySelector: (selector) => nodes[selector] ??= element(),
+    addEventListener: (name, fn) => { events[name] = fn; } };
+  class Clock extends Date { static now() { return now; } }
+  const ctx = { document, window: { addEventListener() {} }, Date: Clock, setInterval: (fn) => { tick = fn; } };
+  require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname, '../web/usage.js'), 'utf8') + '\nglobalThis.meters = CaptainUsage;', ctx);
+  const checkedAt = now, hostAhead = 3600_000; // The host's clock can differ from the phone's.
+  ctx.meters.start(async (body, route) => {
+    requests.push([body === undefined ? 'GET' : 'POST', route]);
+    if (!online) throw Error('offline');
+    return { now: now + hostAhead, checking, services: [{ id: 'codex', name: 'Codex', short: 'Cx', state: 'ok', checkedAt: checkedAt + hostAhead,
+      stale: false, blocked: false, message: '', groups: [{ name: '', limits: [{ kind: 'weekly', label: 'Weekly', short: 'wk', scope: '',
+        used: 85, resetsAt: checkedAt + hostAhead + 40 * 60_000, idle: false }] }] }] };
+  });
+  const pass = async (minutes) => { now = checkedAt + minutes * 60_000; tick(); await settle(); };
+  const bar = () => nodes['#usage > summary'].innerHTML;
+  await pass(5);
+  assert.equal(requests.length, 0, 'a hidden page asks for nothing');
+  document.hidden = false;
+  events.visibilitychange();
+  await settle();
+  assert.deepEqual(requests, [['GET', '/api/usage']]);
+  assert.match(bar(), /usage-state warn.*85%/);
+  await pass(5.9);
+  assert.equal(requests.length, 1);
+  await pass(6);
+  assert.equal(requests.length, 2);
+  checking = true;
+  await pass(7);
+  await pass(7.05);
+  assert.equal(requests.length, 4, 'it asks again soon while a check runs');
+  online = false;
+  await pass(24);
+  assert.match(bar(), /85%/);
+  await pass(26);
+  assert.match(bar(), /usage-bar stale.*26m/);
+  assert.doesNotMatch(bar(), /warn|>85%/);
+  await pass(40);
+  assert.match(bar(), /—/);
+  assert.doesNotMatch(bar() + nodes['.usage-body'].innerHTML, /85/);
+  assert.match(nodes['#usage > summary'].attributes['aria-label'], /Codex unavailable/);
+  // The page's own clock moves back: it asks once, then keeps its normal pace.
+  const before = requests.length;
+  for (const [minutes, count] of [[-30, 1], [-29.1, 1], [-29, 2]]) {
+    await pass(minutes);
+    assert.equal(requests.length - before, count, 'after the clock moves back, at ' + minutes + ' minutes');
+  }
+});
+
+test('any limit at 80% or more without its own bar warns once with an icon and spoken text', async () => {
+  const nodes = {}, events = {};
+  const now = Date.parse('2030-01-01T00:00:00Z'), resetsAt = now + 60 * 60_000;
+  let services = [];
+  const element = () => ({ attributes: {}, innerHTML: '', textContent: '', addEventListener() {}, contains: () => false,
+    setAttribute(name, value) { this.attributes[name] = value; } });
+  const document = { hidden: false, querySelector: (selector) => nodes[selector] ??= element(),
+    addEventListener: (name, fn) => { events[name] = fn; } };
+  class Clock extends Date { static now() { return now; } }
+  const ctx = { document, window: { addEventListener() {} }, Date: Clock, setInterval() {} };
+  require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname, '../web/usage.js'), 'utf8') + '\nglobalThis.meters = CaptainUsage;', ctx);
+  ctx.meters.start(async () => ({ now, checking: false, services }));
+  await settle(); // Starting asks once by itself, and a second request would be skipped until that ends.
+  const show = async (next) => { services = next; await ctx.meters.poll(); return {
+    html: nodes['#usage > summary'].innerHTML,
+    label: nodes['#usage > summary'].attributes['aria-label'],
+    icons: (nodes['#usage > summary'].innerHTML.match(/<svg /g) || []).length,
+  }; };
+  const make = (name, short, limits) => ({ id: name.toLowerCase(), name, short, state: 'ok', checkedAt: now,
+    stale: false, blocked: false, message: '', groups: [{ name: '', limits }] });
+  const entry = (kind, label, short, used, scope = '') => ({ kind, label, short, scope, used, resetsAt, idle: false });
+
+  // Codex: weekly bar at 2% plus an unnamed 30-day limit at 95% (no bar of its own).
+  const codex = await show([make('Codex', 'Cx', [
+    entry('weekly', 'Weekly', 'wk', 2),
+    entry('other', '30-day', '30d', 95),
+  ])]);
+  assert.equal(codex.icons, 1, 'unnamed hidden 95% limit shows a warning icon');
+  assert.match(codex.html, /usage-state warn/);
+  assert.match(codex.label, /Codex weekly 2 percent used, 30-day 95 percent used/);
+
+  // Claude: separately named weekly limit still warns.
+  const claude = await show([make('Claude', 'Cl', [
+    entry('session', 'Session · 5-hour', '5h', 10),
+    entry('weekly', 'Weekly', 'wk', 20),
+    entry('weekly', 'Weekly · Example', 'wk', 83, 'Example'),
+  ])]);
+  assert.equal(claude.icons, 1, 'scoped weekly limit still shows a warning icon');
+  assert.match(claude.label, /Weekly · Example 83 percent used/);
+
+  // A limit that already has its own bar does not warn twice.
+  const single = await show([make('Codex', 'Cx', [
+    entry('weekly', 'Weekly', 'wk', 85),
+  ])]);
+  assert.equal(single.icons, 1, 'shown 85% bar warns only once');
+  assert.equal((single.label.match(/85 percent used/g) || []).length, 1, 'shown 85% bar is spoken only once');
+  const pair = await show([make('Codex', 'Cx', [
+    entry('weekly', 'Weekly', 'wk', 85),
+    entry('other', '30-day', '30d', 95),
+  ])]);
+  assert.equal(pair.icons, 1, 'a bar and a hidden limit share one warning icon');
+  assert.match(pair.label, /Codex weekly 85 percent used, 30-day 95 percent used\. Show/, 'each limit is spoken once');
 });

@@ -898,6 +898,80 @@ body.office-manager-window { display: block; }
 .office-manager-window .office-setup { margin-inline: auto; }
 .office-current { color: #34554a; background: #e8f1e6; padding: 3px 7px; border-radius: 6px; font-size: 12px; }
 
+/* AI usage meters in the title bar. */
+:root { --usage-fill: #397453; --usage-track: #d3dccf; --usage-warn: #8f5200; --usage-full: #a3302a; --usage-muted: #566a5e; --usage-panel: #fff; }
+main > header { container: page-header / inline-size; position: relative; z-index: 7; }
+main > header > * { flex: none; }
+/* Long names shorten, the office before the page. */
+#crumb, #page { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+main > header > #crumb { flex: 0 1000 auto; min-width: 22px; }
+main > header > #page { flex: 0 1 auto; min-width: 0; }
+.usage { position: relative; margin-left: auto; }
+.usage:not([hidden]) + .host { margin-left: 0; }
+.usage > summary { position: relative; display: flex; align-items: center; gap: 12px; height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; list-style: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.usage > summary::-webkit-details-marker { display: none; }
+.usage > summary:focus-visible, .usage-panel :focus-visible { outline: 3px solid #7aab51; outline-offset: 2px; }
+.usage-item, .usage-state, .usage-line { display: flex; align-items: center; gap: 6px; }
+.usage-item + .usage-item { padding-left: 12px; border-left: 1px solid var(--line); }
+.usage-item > strong { font-weight: 600; }
+.usage-item > abbr { display: none; font-weight: 650; text-decoration: none; }
+.usage-state { font-weight: 650; }
+.usage svg { flex: none; width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.6; }
+.usage .warn { color: var(--usage-warn); }
+.usage .full { color: var(--usage-full); }
+.usage .muted { color: var(--usage-muted); }
+.usage-bars { display: grid; gap: 3px; }
+.usage-line { gap: 4px; color: var(--usage-muted); font-size: 9px; line-height: 9px; }
+.usage-line > span:not(.usage-bar) { min-width: 12px; }
+.usage-bar { display: block; width: 46px; height: 5px; border-radius: 3px; background: var(--usage-track); overflow: hidden; }
+.usage-bar i { display: block; height: 100%; border-radius: 3px; background: var(--usage-fill); }
+.usage-bar i:not([style='width:0%']) { min-width: 2px; }
+.usage-bar.warn i { background: var(--usage-warn); }
+.usage-bar.full i { background: var(--usage-full); }
+.usage-bar:is(.stale, .none) { outline: 1px dashed var(--usage-muted); background: none; }
+.usage-bar.stale i { background: repeating-linear-gradient(115deg, var(--usage-muted) 0 2px, transparent 2px 4px); }
+.usage-panel { position: absolute; top: calc(100% + 8px); right: 0; display: flex; flex-direction: column; gap: 12px; width: 350px; max-height: calc(100dvh - 76px); padding: 14px 16px; border: 1px solid var(--line); border-radius: 9px; background: var(--usage-panel); box-shadow: 0 12px 28px #193e3526; font-size: 13px; line-height: 1.35; }
+.usage-head, .usage-service, .usage-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#usage-refresh { padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
+#usage-refresh[aria-disabled='true'] { color: var(--usage-muted); cursor: default; }
+#usage-status { color: var(--usage-muted); font-size: 12px; }
+#usage-status:empty { margin-top: -12px; }
+.usage-body { display: grid; gap: 12px; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.usage-body section { display: grid; gap: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
+.usage-body :is(small, h3, footer) { font-size: 12px; }
+.usage-body :is(small, footer) { color: var(--usage-muted); overflow-wrap: anywhere; }
+.usage-body h3 { font-weight: 600; }
+.usage-service small { display: flex; align-items: center; gap: 4px; }
+.usage-row > span { min-width: 0; overflow-wrap: anywhere; }
+.usage-row strong { display: inline-flex; flex: none; align-items: center; gap: 4px; font-weight: 600; }
+.usage-body .usage-bar { width: auto; height: 6px; margin: 4px 1px 3px; }
+/* A narrow title bar uses short service names and shrinks the host to its dot. Widths leave out its 24px of padding. */
+@container page-header (max-width: 836px) {
+  .usage > summary { gap: 7px; padding: 0 7px; }
+  .usage-item { gap: 4px; }
+  .usage-item + .usage-item { padding-left: 7px; }
+  .usage-item > strong, .usage-line > span:not(.usage-bar) { display: none; }
+  .usage-item > abbr { display: inline; }
+  .usage-line .usage-bar { width: 22px; }
+  .host > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+/* A widened side menu can leave less room than a phone has. */
+@container page-header (max-width: 476px) {
+  #crumb, #crumb + b, .usage-state > span { display: none; }
+}
+@media (max-width: 720px) {
+  #crumb, #crumb + b, .usage-state > span { display: none; }
+  main > header { gap: 7px; }
+  .usage { position: static; }
+  .usage > summary, main > header > .appearance-menu > summary { height: 32px; }
+  main > header > .appearance-menu > summary { width: 32px; }
+  /* A taller touch area than the bar has room to show. */
+  .usage > summary::after { content: ''; position: absolute; inset: -8px -4px; }
+  .usage-panel { top: calc(100% + 4px); right: 12px; left: 12px; width: auto; }
+  .usage-panel.above { top: auto; bottom: calc(100% + 4px); }
+  #usage-refresh { min-height: 44px; padding: 0 16px; }
+}
+
 /* Office switcher in the navigation rail. */
 #office-switcher { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 96px; max-height: 34dvh; margin-top: auto; padding: 10px 0; border-top: 1px solid #3d5b4d; }
 #office-switcher[hidden] { display: none; }
