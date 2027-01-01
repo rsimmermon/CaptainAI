@@ -1367,8 +1367,8 @@ test('Agents navigation and disclosure act independently of the saved rail width
   ctx.document.body.classList = { toggle() {} };
   vm.runInNewContext("office={ID:'o'}; paintNavigation()", ctx);
   assert.deepEqual(Array.from(nav.innerHTML.matchAll(/data-page="([^"]+)"/g), match => match[1]),
-    ['Home', 'Tasks', 'Conversations', 'Automations', 'Agents', 'Version Control']);
-  assert.match(nav.innerHTML, /<\/section><\/div><button data-page="Version Control"/);
+    ['Home', 'Tasks', 'Conversations', 'Automations', 'Version Control', 'Agents']);
+  assert.match(nav.innerHTML, /Version Control<\/button><div class="agents-nav-group">/);
   vm.runInNewContext("paintNavigation=()=>{}; update=()=>{};", ctx);
   ctx.bindNavDivider();
   divider.onpointerdown({

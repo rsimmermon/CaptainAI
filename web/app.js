@@ -911,7 +911,7 @@ function paintNavigation() {
         '</div><p class="roster-empty" hidden>No matching agents</p>'
       : '') +
     '</section>';
-  const links = ['Home', 'Tasks', 'Conversations', 'Automations', 'Agents', 'Version Control']
+  const links = ['Home', 'Tasks', 'Conversations', 'Automations', 'Version Control', 'Agents']
     .map((k) => {
       const active = k === page || (page === 'Session' && k === 'Agents');
       const link =
