@@ -1228,12 +1228,18 @@ test('Home divider adjusts, remembers the office split, and fits a resized viewp
     },
     setAttribute() {},
   };
+  // The conversation pane: its scrolling part, the Needs You button and the composer.
+  let card = null;
+  const part = (height, border, holdsCard = false) =>
+    ({ scrollHeight: height, clientHeight: height, offsetHeight: height + border, contains: () => holdsCard });
+  const chat = { offsetHeight: 243, clientHeight: 241, querySelector: () => card,
+    children: [part(68, 0, true), part(35, 2), part(135, 1)] };
   const storage = new Map();
   const context = {
     URLSearchParams,
     location: { hash: '' },
     document: {
-      querySelector: (q) => (q === '.home-panes' ? group : q === '#home-divider' ? handle : {}),
+      querySelector: (q) => (q === '.home-panes' ? group : q === '#home-divider' ? handle : q === '#home-conversation' ? chat : {}),
       addEventListener() {},
     },
     localStorage: { getItem: (k) => storage.get(k), setItem: (k, v) => storage.set(k, v) },
@@ -1263,6 +1269,29 @@ test('Home divider adjusts, remembers the office split, and fits a resized viewp
   group.clientHeight = 720;
   resize();
   assert.equal(panelHeight, original + 44);
+  // An open question card gets the room it needs, up to the usual limit.
+  const saved = storage.get('captain-home-chat-height/test');
+  card = { offsetHeight: 300 };
+  context.bindHomeDivider();
+  assert.equal(panelHeight, 300 + 2 + 37 + 136);
+  resize();
+  assert.equal(panelHeight, 475);
+  card = { offsetHeight: 583 };
+  context.bindHomeDivider();
+  assert.equal(panelHeight, 702 - 90);
+  // The operator can still choose another height. It lasts while a card is open and is not saved.
+  handle.onkeydown({ key: 'ArrowDown', shiftKey: true, preventDefault() {} });
+  assert.equal(panelHeight, 612 - 64);
+  context.bindHomeDivider();
+  resize();
+  assert.equal(panelHeight, 548);
+  assert.equal(storage.get('captain-home-chat-height/test'), saved);
+  card = null;
+  context.bindHomeDivider();
+  assert.equal(panelHeight, original + 44);
+  card = { offsetHeight: 583 };
+  context.bindHomeDivider();
+  assert.equal(panelHeight, 612, 'the next card starts with the room it needs');
 });
 
 test('agent cards and navigation share status and measured context percentages', () => {
@@ -1632,6 +1661,195 @@ test('open questions can be answered in place across office views', async () => 
     assert.equal(action.OfficeID, 'office');
     assert.equal(action.Answers, values);
   }
+});
+
+// A small page for the real question card: enough of the DOM to press its controls.
+function questionCardPage() {
+  const vm = require('node:vm');
+  const page = { focused: null, scrolled: [] };
+  class Node {
+    constructor(tagName) {
+      Object.assign(this, { tagName, children: [], dataset: {}, attributes: {}, text: '', hidden: false, disabled: false });
+      const names = new Set();
+      this.classList = {
+        toggle: (name, on) => (on ? names.add(name) : names.delete(name)),
+        contains: (name) => names.has(name),
+      };
+    }
+    set textContent(value) { this.children = []; this.text = String(value); }
+    get textContent() { return this.text + this.children.map((child) => child.textContent).join(''); }
+    append(...nodes) { this.children.push(...nodes); }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    all(...tags) { return this.children.flatMap((child) => [...(tags.includes(child.tagName) ? [child] : []), ...child.all(...tags)]); }
+    querySelector() { return this.all('input', 'textarea')[0] || null; }
+    focus() { page.focused = this; }
+    scrollIntoView() { page.scrolled.push(this); }
+  }
+  const context = {
+    document: { createElement: (tag) => new Node(tag) },
+    Transcript: { appendMessageText: (node, text) => (node.textContent = text) },
+  };
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../dist/question-card.js'), 'utf8'), context);
+  page.Error = vm.runInContext('Error', context);
+  let count = 0;
+  page.mount = (kind, items, send, ID = 'question-' + ++count) => {
+    const parent = new Node('div');
+    const question = { ID, AgentID: 'lead', kind, blocking: true,
+      items: items.map((options, i) => ({ id: 'item-' + i, question: 'Item ' + (i + 1), multiSelect: false,
+        options: options.map((id) => ({ id, label: id })) })) };
+    context.OfficeQuestionCards.mount(parent, question, 'Lead', 'Build', false, send);
+    const form = parent.children[0], groups = form.all('fieldset');
+    return {
+      ID, form, groups,
+      button: form.all('button').find((button) => button.type === 'submit'),
+      message: form.all('p').find((p) => p.attributes.role === 'status'),
+      error: form.all('p').find((p) => p.attributes.role === 'alert'),
+      choose: (i, k = 0) => groups[i].all('input')[k].onchange(),
+      type: (i, text) => { const note = groups[i].all('textarea')[0]; note.value = text; note.oninput(); },
+      press: () => form.onsubmit({ preventDefault() {} }),
+      marked: () => groups.map((group) => group.classList.contains('missing')),
+      flagged: () => groups.map((group) => !group.all('small').find((small) => small.className === 'question-flag').hidden),
+    };
+  };
+  return page;
+}
+
+test('Send answer stays clickable and names every question that still needs an answer', async () => {
+  const page = questionCardPage();
+  const sent = [];
+  const send = async (values) => sent.push(JSON.parse(JSON.stringify(values)));
+  const two = [['yes', 'no'], ['merge', 'wait']];
+  const message = (first, second) => 'Still needs an answer: ' + (first && second ? '' : first ? 'question 2 of 2'
+    : second ? 'question 1 of 2' : 'questions 1 and 2 of 2');
+  for (const [name, first, second] of [['none', false, false], ['first only', true, false], ['second only', false, true], ['both', true, true]]) {
+    const card = page.mount('decision', two, send);
+    assert.equal(card.button.disabled, false, name);
+    assert.equal(card.message.textContent, '', name + ': nothing is reported before the first press');
+    assert.deepEqual(card.flagged(), [false, false], name);
+    if (first) card.choose(0);
+    if (second) card.choose(1, 1);
+    sent.length = 0;
+    page.focused = null;
+    page.scrolled = [];
+    await card.press();
+    if (first && second) {
+      assert.deepEqual(sent, [[{ id: 'item-0', choices: ['yes'], text: '' }, { id: 'item-1', choices: ['wait'], text: '' }]]);
+      assert.equal(card.message.textContent, '');
+      assert.equal(page.focused, null);
+      continue;
+    }
+    assert.deepEqual(sent, [], name + ': nothing is sent');
+    assert.equal(card.message.textContent, message(first, second), name);
+    assert.equal(card.message.attributes.role, 'status');
+    assert.deepEqual(card.marked(), [!first, !second], name);
+    assert.deepEqual(card.flagged(), [!first, !second], name);
+    const target = card.groups[first ? 1 : 0];
+    assert.deepEqual(page.scrolled, [target], name + ': the first missing question is brought into view');
+    assert.equal(page.focused, target.all('input')[0], name + ': and focused');
+    assert.equal(card.button.disabled, false, name + ': the button can be pressed again');
+    // A redraw of the page keeps the choices and the message.
+    const again = page.mount('decision', two, send, card.ID);
+    assert.equal(again.message.textContent, message(first, second), name);
+    assert.deepEqual(again.marked(), [!first, !second], name);
+    assert.deepEqual(again.groups.map((group) => group.all('input').map((input) => input.checked)),
+      [[first, false], [false, second]], name);
+    // The message follows the answers, then one press sends one request.
+    again.choose(first ? 1 : 0);
+    if (!first && !second) {
+      assert.equal(again.message.textContent, message(true, false));
+      assert.deepEqual(again.marked(), [false, true]);
+      again.choose(1);
+    }
+    assert.equal(again.message.textContent, '');
+    assert.deepEqual(again.marked(), [false, false]);
+    assert.deepEqual(again.flagged(), [false, false]);
+    await again.press();
+    assert.equal(sent.length, 1, name);
+  }
+  const three = page.mount('decision', [['a'], ['b'], ['c']], send);
+  await three.press();
+  assert.equal(three.message.textContent, 'Still needs an answer: questions 1, 2 and 3 of 3');
+  three.choose(1);
+  assert.equal(three.message.textContent, 'Still needs an answer: questions 1 and 3 of 3');
+});
+
+test('a typed answer counts on clarification and decision cards; plan and permission cards need a choice', async () => {
+  const page = questionCardPage();
+  const sent = [];
+  const send = async (values) => sent.push(values.map((value) => [value.choices.join(), value.text]));
+  for (const kind of ['clarification', 'decision']) {
+    const card = page.mount(kind, [['yes', 'no'], ['merge', 'wait']], send);
+    card.type(0, 'Only on Friday');
+    card.type(1, '   ');
+    await card.press();
+    assert.deepEqual(sent, [], kind + ': blank text is not an answer');
+    assert.equal(card.message.textContent, 'Still needs an answer: question 2 of 2', kind);
+    card.type(1, 'Wait for the builds');
+    assert.equal(card.message.textContent, '', kind);
+    await card.press();
+    assert.deepEqual(sent.splice(0), [[['', 'Only on Friday'], ['', 'Wait for the builds']]], kind);
+  }
+  for (const kind of ['plan', 'permission']) {
+    const card = page.mount(kind, [['approve', 'reject'], ['approve', 'reject']], send);
+    card.type(0, 'Looks fine');
+    card.type(1, 'Looks fine');
+    await card.press();
+    assert.deepEqual(sent, [], kind + ': text alone is not a choice');
+    assert.equal(card.message.textContent, 'Still needs an answer: questions 1 and 2 of 2', kind);
+    card.choose(0);
+    card.choose(1, 1);
+    await card.press();
+    assert.deepEqual(sent.splice(0), [[['approve', 'Looks fine'], ['reject', 'Looks fine']]], kind);
+  }
+  // A card with one question says what to do instead of numbering it.
+  for (const [kind, options, expected] of [['decision', ['yes', 'no'], 'choose an option or write a response'],
+    ['clarification', [], 'write an answer'], ['permission', ['approve', 'reject'], 'choose an option']]) {
+    const card = page.mount(kind, [options], send);
+    assert.equal(card.button.disabled, false, kind);
+    await card.press();
+    assert.deepEqual(sent, [], kind);
+    assert.equal(card.message.textContent, 'Still needs an answer: ' + expected, kind);
+    assert.equal(page.focused, card.groups[0].all('input', 'textarea')[0], kind);
+    if (options.length) card.choose(0);
+    else card.type(0, 'Yes');
+    assert.equal(card.message.textContent, '', kind);
+    await card.press();
+    assert.equal(sent.splice(0).length, 1, kind);
+  }
+});
+
+test('a complete card sends one request however often it is pressed, and keeps a failure across a redraw', async () => {
+  const page = questionCardPage();
+  const requests = [];
+  const send = () => new Promise((resolve, reject) => requests.push({ resolve, reject }));
+  const card = page.mount('decision', [['yes', 'no'], ['merge', 'wait']], send);
+  card.choose(0);
+  card.choose(1);
+  const first = card.press();
+  assert.equal(card.button.disabled, true, 'the button is disabled only while the answer is on its way');
+  await card.press();
+  // The page redraws the card while the request is open.
+  const redrawn = page.mount('decision', [['yes', 'no'], ['merge', 'wait']], send, card.ID);
+  assert.equal(redrawn.button.disabled, true);
+  await redrawn.press();
+  assert.equal(requests.length, 1);
+  requests[0].reject(page.Error('Failed to fetch'));
+  await first;
+  assert.equal(redrawn.error.textContent, 'Failed to fetch');
+  assert.equal(redrawn.error.attributes.role, 'alert');
+  assert.equal(redrawn.button.disabled, false);
+  const later = page.mount('decision', [['yes', 'no'], ['merge', 'wait']], send, card.ID);
+  assert.equal(later.error.textContent, 'Failed to fetch', 'the failure is still shown after another redraw');
+  const retry = later.press();
+  assert.equal(later.error.textContent, '');
+  assert.equal(requests.length, 2);
+  requests[1].resolve();
+  await retry;
+  // A sent answer leaves nothing behind for a question that reuses the ID.
+  const fresh = page.mount('decision', [['yes', 'no'], ['merge', 'wait']], send, card.ID);
+  assert.deepEqual(fresh.groups.flatMap((group) => group.all('input').map((input) => input.checked)), [false, false, false, false]);
+  assert.equal(fresh.button.disabled, false);
 });
 
 test('malformed dispatch is corrected before one worker starts; an exhausted request can be retried', async (t) => {

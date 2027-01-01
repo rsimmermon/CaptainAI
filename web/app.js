@@ -626,8 +626,10 @@ function pendingQuestions(agent, o = office) {
 }
 function questionList(open) {
   if (!open.length) return '';
+  // The list scrolls in Conversations and in a session, and keeps its place when the page redraws.
+  const place = [office.ID, 'questions', page, needsView ? 'needs' : sessionID].join('/');
   return (
-    '<div class="question-list">' +
+    '<div class="question-list" data-board-scroll="' + esc(place) + '">' +
     open.map((q) => '<div data-answer-question="' + esc(q.ID) + '"></div>').join('') +
     '</div>'
   );
@@ -1457,9 +1459,14 @@ function homePaneLimits(available) {
   const max = Math.max(min, available - Math.min(90, Math.round(available * 0.25)));
   return { min, max };
 }
+// The height the operator chose while a question card was open, by office.
+const answerHeights = new Map();
 function bindHomeDivider() {
   const group = $('.home-panes'),
-    handle = $('#home-divider');
+    handle = $('#home-divider'),
+    chat = $('#home-conversation'),
+    questions = chat.querySelector('.question-list');
+  if (!questions) answerHeights.delete(office.ID);
   const key = 'captain-home-chat-height/' + office.ID;
   let preferred = Number(localStorage.getItem(key)) || 0,
     height = 0,
@@ -1474,7 +1481,18 @@ function bindHomeDivider() {
     handle.setAttribute('aria-valuenow', String(height));
     handle.setAttribute('aria-valuetext', height + ' pixels for conversation');
   }
+  // An open question card gets the room it needs, up to the usual limit, until the
+  // operator drags the divider. That choice lasts while a card is open and is not saved.
+  function settle() {
+    fit(preferred);
+    if (!questions) return;
+    let room = questions.offsetHeight + chat.offsetHeight - chat.clientHeight;
+    for (const part of chat.children)
+      if (!part.contains(questions)) room += part.scrollHeight + part.offsetHeight - part.clientHeight;
+    fit(answerHeights.get(office.ID) || Math.max(height, room));
+  }
   function remember() {
+    if (questions) return void answerHeights.set(office.ID, height);
     preferred = height;
     localStorage.setItem(key, String(height));
   }
@@ -1506,9 +1524,9 @@ function bindHomeDivider() {
     );
     remember();
   };
-  fit(preferred);
+  settle();
   homeObserver = new ResizeObserver(() => {
-    if (!resizingHome) fit(preferred);
+    if (!resizingHome) settle();
   });
   homeObserver.observe(group);
 }
@@ -1664,10 +1682,13 @@ function render() {
     scrollPositions.set(pane.dataset.boardScroll, pane.classList.contains('board') ? pane.scrollLeft : pane.scrollTop);
   }
   const oldScroll = $('.session-scroll');
+  const pageTop = document.scrollingElement?.scrollTop;
   if (oldScroll)
     scrollPositions.set(
       oldScroll.dataset.scroll,
-      oldScroll.scrollHeight - oldScroll.scrollTop - oldScroll.clientHeight < 40
+      // A pane that holds a question card stays exactly where the operator left it.
+      !oldScroll.querySelector('.question-card') &&
+        oldScroll.scrollHeight - oldScroll.scrollTop - oldScroll.clientHeight < 40
         ? Infinity
         : oldScroll.scrollTop,
     );
@@ -1699,7 +1720,7 @@ function render() {
       ' IN PROGRESS</span></div></div>' +
       '<div id="home-divider" role="separator" tabindex="0" aria-label="Orchestrator conversation height" aria-orientation="horizontal" aria-controls="home-conversation"></div>' +
       '<section class="session home-chat" id="home-conversation"><div class="session-scroll" data-scroll="' +
-      esc(office.ID + '/home') +
+      esc(office.ID + '/home' + pendingQuestions().slice(0, 1).map((q) => '/' + q.ID)) +
       '">' +
       (response >= 0 ? messageRow(office.Inbox[response], response, undefined, messageTints()) : '') +
       questionList(pendingQuestions()) +
@@ -1864,7 +1885,14 @@ function render() {
   const scroll = $('.session-scroll');
   if (scroll) {
     const y = scrollPositions.get(scroll.dataset.scroll);
-    scroll.scrollTop = Number.isFinite(y) ? y : scroll.scrollHeight;
+    const questions = page === 'Home' && scroll.querySelector('.question-list');
+    // A question that has just appeared on Home starts at its first item. Where the pane
+    // does not scroll, on a phone, the page scrolls to the card whenever Home opens.
+    if (questions && oldScroll?.dataset.scroll !== scroll.dataset.scroll &&
+        (y === undefined || scroll.scrollHeight <= scroll.clientHeight)) questions.scrollIntoView();
+    else scroll.scrollTop = Number.isFinite(y) ? y : scroll.scrollHeight;
+    // The page is rebuilt in steps, which would otherwise move a phone's page under the card.
+    if (questions && oldScroll?.dataset.scroll === scroll.dataset.scroll) document.scrollingElement.scrollTop = pageTop;
   }
   if (focusedTurn !== undefined && oldScroll?.dataset.scroll === scroll?.dataset.scroll)
     scroll?.querySelector('[data-turn="' + focusedTurn + '"]')?.focus({ preventScroll: true });

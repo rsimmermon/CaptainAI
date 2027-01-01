@@ -96,5 +96,7 @@
 :root[data-theme="dark"] .office-current { color: #b9e7c3; background: #294a36; }
 :root[data-theme="dark"] .question-card .primary { background: var(--app-action); color: var(--app-action-ink); }
 :root[data-theme="dark"] .session .question-card .primary { background: var(--accent); color: var(--bg); }
+/* The .primary rule above outranks chat.css, so the disabled answer button is restated here. */
+:root[data-theme="dark"] #content .question-card .primary:disabled { background: #84978d33; color: inherit; }
 :root[data-theme="dark"] { --usage-fill: #a7cf78; --usage-track: #44574d; --usage-warn: #f3bd62; --usage-full: #ff9d90; --usage-muted: #afc2b8; --usage-panel: #202a28; }
 :root[data-theme="dark"] .usage :is(summary, .usage-panel, #usage-refresh, section, .usage-item) { border-color: var(--app-control); }
