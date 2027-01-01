@@ -645,7 +645,8 @@ body.home-open {
   flex: 1;
   min-height: 0;
 }
-.home-open main > header {
+main > header {
+  flex: none;
   height: 56px;
   font-size: 12px;
 }
@@ -748,7 +749,7 @@ body.home-open {
   overflow: auto;
 }
 @media (max-width: 720px) {
-  .home-open main > header {
+  main > header {
     height: 38px;
   }
   body.home-open {

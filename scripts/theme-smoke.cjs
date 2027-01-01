@@ -257,8 +257,16 @@ app.whenReady().then(async () => {
             throw Error('Appearance or navigation did not apply: ' + JSON.stringify({ size, theme, page, state }));
           if (page !== 'Tasks' && state.overflow)
             throw Error('Horizontal page overflow: ' + JSON.stringify({ size, theme, page }));
-          if (page === 'Home' && state.headerHeight !== (size === 'phone' ? 38 : 56))
-            throw Error('Home header is missing or incorrectly sized: ' + JSON.stringify({ size, theme, state }));
+          if (state.headerHeight !== (size === 'phone' ? 38 : 56))
+            throw Error('Page header height differs from Home: ' + JSON.stringify({ size, theme, state }));
+          const header = await window.webContents.executeJavaScript(`(() => {
+            const row = document.querySelector('main > header');
+            const crumb = document.querySelector('#crumb');
+            return { inset: crumb.getBoundingClientRect().left - row.getBoundingClientRect().left,
+              font: getComputedStyle(crumb).fontSize, gap: getComputedStyle(row).columnGap };
+          })()`);
+          if (header.inset !== 12 || header.font !== '12px' || header.gap !== '13px')
+            throw Error('Breadcrumb spacing or text differs from Home: ' + JSON.stringify({ size, theme, page, header }));
           if (page === 'Version Control' && state.prBackground !==
               (theme === 'dark' ? 'rgb(32, 42, 40)' : 'rgb(255, 255, 255)'))
             throw Error('PR list did not change theme: ' + JSON.stringify({ size, theme, state }));
