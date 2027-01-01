@@ -1053,6 +1053,8 @@ export class Offices {
     this.controller.abort();
   }
   private save(o: Office) {
+    // Another host may own the data folder once this one has closed.
+    if (this.stopped) return;
     for (const r of o.Automations)
       if (r.When === 'blocked')
         for (const id of Object.keys(r.Seen))

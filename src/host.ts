@@ -300,6 +300,7 @@ export async function startHost(options: HostOptions, runner?: Runner) {
     for (const hash of saved) if (typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash)) devices.add(hash);
   }
   const unlock = () => {
+    process.off('exit', unlock);
     try {
       if (readFileSync(lock, 'utf8') === String(process.pid)) unlinkSync(lock);
     } catch {}
@@ -343,6 +344,7 @@ export async function startHost(options: HostOptions, runner?: Runner) {
       offices.stop();
       server.close();
       server.closeAllConnections();
+      unlock();
     },
   };
 }

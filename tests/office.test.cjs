@@ -2398,7 +2398,6 @@ test('paired devices survive a host restart until the desktop unpairs them', asy
   assert.equal(JSON.parse(saved).length, 1);
   assert.ok(!saved.includes(token));
   h.close();
-  fs.rmSync(path.join(dir, 'host.lock'));
   h = await startHost({ dir, root: dir, port: 0 });
   t.after(() => h.close());
   assert.equal((await call(h, 'state', token)).status, 200);
@@ -2410,6 +2409,54 @@ test('paired devices survive a host restart until the desktop unpairs them', asy
   assert.equal((await call(h, 'state', token)).status, 401);
   assert.equal(fs.readFileSync(path.join(dir, 'devices.json'), 'utf8'), '[]');
 });
+test('the office lock is released on close and on process exit without leaving exit listeners', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-lock-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lock = path.join(dir, 'host.lock'), options = { dir, root: dir, port: 0 };
+  const listeners = process.listenerCount('exit');
+  for (let cycle = 0; cycle < 4; cycle++) {
+    const h = await startHost(options);
+    const locked = fs.readFileSync(lock, 'utf8');
+    h.close();
+    assert.equal(locked, String(process.pid));
+    assert.equal(process.listenerCount('exit'), listeners);
+    assert.equal(fs.existsSync(lock), false);
+  }
+  const script = `require(${JSON.stringify(require.resolve('../dist/host'))}).startHost(${JSON.stringify(options)})
+    .then(() => { console.log(require('node:fs').readFileSync(${JSON.stringify(lock)}, 'utf8') === String(process.pid)); process.exit(0); })`;
+  const child = require('node:child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.stdout.trim(), 'true', child.stderr);
+  assert.equal(fs.existsSync(lock), false);
+  (await startHost(options)).close();
+});
+
+test('a change still waiting when its host closes cannot overwrite the next host', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-late-save-'));
+  const catalog = require('../dist/catalog'), discoverEngines = catalog.discoverEngines;
+  t.after(() => { catalog.discoverEngines = discoverEngines; fs.rmSync(dir, { recursive: true, force: true }); });
+  let finishDiscovery;
+  const waiting = new Promise((started) => {
+    catalog.discoverEngines = () => { started(); return new Promise((resolve) => { finishDiscovery = resolve; }); };
+  });
+  const connect = (h) => {
+    const url = new URL(h.url);
+    return [url.origin, { Authorization: 'Bearer ' + url.hash.slice('#desktop='.length), 'Content-Type': 'application/json' }];
+  };
+  const first = await startHost({ dir, root: dir, port: 0 });
+  const [origin, headers] = connect(first);
+  const late = fetch(origin + '/api/change', { method: 'POST', headers,
+    body: JSON.stringify({ Action: 'office', Name: 'Late office', Root: dir, Lead: { Name: 'Lead', Engine: 'Codex' } }) });
+  await Promise.all([waiting, assert.rejects(late), waiting.then(() => first.close())]);
+
+  const second = await startHost({ dir, root: dir, port: 0 });
+  t.after(() => second.close());
+  await createOfficeViaApi(...connect(second), dir);
+  finishDiscovery([{ engine: 'Codex', models: [] }]);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'offices.json'), 'utf8'));
+  assert.deepEqual(saved.map((o) => o.Name), ['Test office']);
+});
+
 test('an office webhook announces questions, completions and failures once and hides its address', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'captain-webhook-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -3011,7 +3058,6 @@ test('a delivery plan survives a restart and reaches a second client', async (t)
     await new Promise(r => setTimeout(r, 10));
   }
   h.close();
-  fs.rmSync(path.join(dir, 'host.lock'));
   h = await startHost({ dir, root: dir, port: 0 }, runner);
   call = await connect();
   [o] = await (await call('state')).json();
