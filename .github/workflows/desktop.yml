@@ -1,5 +1,9 @@
 name: Desktop builds
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -9,6 +13,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -19,6 +24,12 @@ jobs:
       - run: npm test
         env:
           CAPTAIN_TEST_CLI: "1"
+      - name: Prepare the Electron sandbox (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          npm exec -- install-electron
+          sudo chown root:root node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
       - name: Check native clipboard in Electron (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a npm exec -- electron tests/native-clipboard.cjs

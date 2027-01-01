@@ -16,7 +16,8 @@ async function git(cwd: string, ...args: string[]) {
 // Stable IDs keep a renamed agent on the same branch. The checkout is outside
 // the office repository so it never appears in its working-tree status.
 export async function agentWorktree(root: string, officeID: string, agentID: string, runGit = git) {
-  const top = realpathSync(await runGit(root, 'rev-parse', '--show-toplevel'));
+  // Git reports long paths on Windows. Expand shortened folder names so both sides compare equal.
+  const top = realpathSync.native(await runGit(root, 'rev-parse', '--show-toplevel'));
   const parent = join(dirname(top), '.captain-worktrees', officeID);
   const tree = join(parent, agentID);
   const branch = 'captain/' + officeID + '/' + agentID;
@@ -50,7 +51,7 @@ export async function agentWorktree(root: string, officeID: string, agentID: str
   ]);
   if (relative(realpathSync(owner), realpathSync(actual)) !== '' || active !== branch)
     throw Error('Agent checkout no longer belongs to the expected repository and branch.');
-  const cwd = realpathSync(join(tree, relative(top, realpathSync(root))));
+  const cwd = realpathSync(join(tree, relative(top, realpathSync.native(root))));
   const sub = relative(tree, cwd);
   if (isAbsolute(sub) || sub === '..' || sub.startsWith('..' + sep))
     throw Error('Office folder resolves outside the agent worktree.');
