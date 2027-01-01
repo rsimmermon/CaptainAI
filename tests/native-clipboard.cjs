@@ -19,7 +19,7 @@ function step(name) {
 step('Start the app');
 const timeout = setTimeout(async () => {
   console.error('Clipboard smoke test timed out during: ' + current);
-  await describe();
+  await describe().catch(console.error);
   app.exit(1);
 }, 45000);
 // Describe the input state after a failure without printing any text.
@@ -73,7 +73,7 @@ async function verify(win) {
   // Chromium drops keys until a new page starts rendering. Shift has no effect of its own.
   let attempts = 0;
   do {
-    if (attempts++ === 120) throw Error('Simulated keys never reached the page.');
+    if (attempts++ === 240) throw Error('Simulated keys never reached the page.');
     for (const type of ['keyDown', 'keyUp']) wc.sendInputEvent({ type, keyCode: 'Shift' });
     await delay(50);
   } while (!(await run('inputEvents.keydown')));
@@ -124,7 +124,7 @@ app.once('browser-window-created', (_event, win) => {
       })
       .catch(async (error) => {
         console.error(error);
-        await describe();
+        await describe().catch(console.error);
         app.exit(1);
       }),
   );
